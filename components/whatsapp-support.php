@@ -52,14 +52,14 @@ if (!function_exists('dameos_wa_support_config')) {
         dameos_load_env();
 
         return [
-            'api_version'         => trim((string) (dameos_env('WHATSAPP_API_VERSION', 'v21.0') ?? 'v21.0')),
+            'api_version'         => trim((string) (dameos_env('WHATSAPP_API_VERSION', '') ?? '')),
             'access_token'        => trim((string) (dameos_env('WHATSAPP_ACCESS_TOKEN', '') ?? '')),
             'app_secret'          => trim((string) (dameos_env('WHATSAPP_APP_SECRET', '') ?? '')),
             'verify_token'        => trim((string) (dameos_env('WHATSAPP_VERIFY_TOKEN', '') ?? '')),
             'phone_number_id'     => trim((string) (dameos_env('WHATSAPP_SUPPORT_PHONE_NUMBER_ID', '') ?? '')),
             'business_account_id' => trim((string) (dameos_env('WHATSAPP_SUPPORT_BUSINESS_ACCOUNT_ID', '') ?? '')),
             'template_name'       => trim((string) (dameos_env('WHATSAPP_USECASE_TEMPLATE_NAME', '') ?? '')),
-            'template_language'   => trim((string) (dameos_env('WHATSAPP_TEMPLATE_LANGUAGE', 'en_US') ?? 'en_US')),
+            'template_language'   => trim((string) (dameos_env('WHATSAPP_TEMPLATE_LANGUAGE', '') ?? '')),
             'support_contact'     => trim((string) (dameos_env('WHATSAPP_SUPPORT_CONTACT', '') ?? '')),
         ];
     }
@@ -96,8 +96,9 @@ if (!function_exists('dameos_wa_support_post')) {
     function dameos_wa_support_post(array $payload, string $eventLabel): bool
     {
         $cfg = dameos_wa_support_config();
-        if ($cfg['access_token'] === '' || $cfg['phone_number_id'] === '') {
+        if ($cfg['api_version'] === '' || $cfg['access_token'] === '' || $cfg['phone_number_id'] === '') {
             dameos_wa_support_log('error', 'config_missing', 'WhatsApp support credentials are incomplete in .env.', [
+                'has_api_version' => $cfg['api_version'] !== '',
                 'has_token'    => $cfg['access_token'] !== '',
                 'has_phone_id' => $cfg['phone_number_id'] !== '',
             ]);

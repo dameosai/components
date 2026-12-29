@@ -52,16 +52,16 @@ if (!function_exists('dameos_wa_otp_config')) {
         dameos_load_env();
 
         return [
-            'api_version'         => trim((string) (dameos_env('WHATSAPP_API_VERSION', 'v21.0') ?? 'v21.0')),
+            'api_version'         => trim((string) (dameos_env('WHATSAPP_API_VERSION', '') ?? '')),
             'access_token'        => trim((string) (dameos_env('WHATSAPP_ACCESS_TOKEN', '') ?? '')),
             'phone_number_id'     => trim((string) (dameos_env('WHATSAPP_PHONE_NUMBER_ID', '') ?? '')),
             'business_account_id' => trim((string) (dameos_env('WHATSAPP_BUSINESS_ACCOUNT_ID', '') ?? '')),
             'template_name'       => trim((string) (dameos_env('WHATSAPP_TEMPLATE_NAME', '') ?? '')),
-            'template_language'   => trim((string) (dameos_env('WHATSAPP_TEMPLATE_LANGUAGE', 'en_US') ?? 'en_US')),
-            'expiry_minutes'      => max(1, (int) (dameos_env('WHATSAPP_OTP_EXPIRY_MINUTES', '5') ?? '5')),
-            'otp_length'          => max(4, min(10, (int) (dameos_env('WHATSAPP_OTP_LENGTH', '6') ?? '6'))),
-            'max_attempts'        => max(1, (int) (dameos_env('WHATSAPP_OTP_MAX_ATTEMPTS', '5') ?? '5')),
-            'resend_cooldown'     => max(15, (int) (dameos_env('WHATSAPP_OTP_RESEND_COOLDOWN', '60') ?? '60')),
+            'template_language'   => trim((string) (dameos_env('WHATSAPP_TEMPLATE_LANGUAGE', '') ?? '')),
+            'expiry_minutes'      => (int) (dameos_env('WHATSAPP_OTP_EXPIRY_MINUTES', '') ?? ''),
+            'otp_length'          => (int) (dameos_env('WHATSAPP_OTP_LENGTH', '') ?? ''),
+            'max_attempts'        => (int) (dameos_env('WHATSAPP_OTP_MAX_ATTEMPTS', '') ?? ''),
+            'resend_cooldown'     => (int) (dameos_env('WHATSAPP_OTP_RESEND_COOLDOWN', '') ?? ''),
         ];
     }
 }
@@ -103,11 +103,19 @@ if (!function_exists('dameos_wa_otp_send')) {
             return false;
         }
 
-        if ($cfg['access_token'] === '' || $cfg['phone_number_id'] === '' || $cfg['template_name'] === '') {
+        if (
+            $cfg['api_version'] === ''
+            || $cfg['access_token'] === ''
+            || $cfg['phone_number_id'] === ''
+            || $cfg['template_name'] === ''
+            || $cfg['template_language'] === ''
+        ) {
             dameos_wa_otp_log('error', 'config_missing', 'WhatsApp OTP configuration is incomplete in .env.', [
+                'has_api_version' => $cfg['api_version'] !== '',
                 'has_token'    => $cfg['access_token'] !== '',
                 'has_phone_id' => $cfg['phone_number_id'] !== '',
                 'has_template' => $cfg['template_name'] !== '',
+                'has_language' => $cfg['template_language'] !== '',
             ]);
             return false;
         }
