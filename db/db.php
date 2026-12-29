@@ -1,13 +1,9 @@
 <?php
 declare(strict_types=1);
 
-/**
- * Centralized Database Configuration for all DameosAI projects.
- * Connects lazily via PDO using credentials from the parent .env file.
- *
- * Supported keys: auth, admin, dameosai, lms, pms, hrms, support
- */
-
+/* ============================================================
+ * 1. Base Path and Environment Configuration
+ * ============================================================ */
 if (!function_exists('dameos_base_path')) {
     function dameos_base_path(): string
     {
@@ -51,7 +47,7 @@ if (!function_exists('dameos_load_env')) {
                 continue;
             }
 
-            // Strip matching surrounding quotes
+            // Minor: Remove matching quotes so values remain consistent.
             $len = strlen($value);
             if ($len >= 2 && (
                 ($value[0] === '"' && $value[$len - 1] === '"') ||
@@ -97,10 +93,10 @@ if (!function_exists('dameos_request_id')) {
     }
 }
 
+/* ============================================================
+ * 2. Structured Database Logging
+ * ============================================================ */
 if (!function_exists('dameos_db_log')) {
-    /**
-     * @param array<string, mixed> $context
-     */
     function dameos_db_log(string $dbKey, string $level, string $event, string $message, array $context = []): void
     {
         $logDir = dameos_base_path() . DIRECTORY_SEPARATOR . 'logs';
@@ -108,7 +104,7 @@ if (!function_exists('dameos_db_log')) {
             @mkdir($logDir, 0750, true);
         }
 
-        // Strip sensitive keys defensively
+        // Minor: Exclude credentials and identifiers from log context.
         foreach (['pass', 'password', 'user', 'username', 'secret', 'token', 'dsn'] as $sensitive) {
             unset($context[$sensitive]);
         }
@@ -130,19 +126,16 @@ if (!function_exists('dameos_db_log')) {
 }
 
 if (!function_exists('dameos_db_log_error')) {
-    /**
-     * @param array<string, mixed> $context
-     */
     function dameos_db_log_error(string $dbKey, string $message, array $context = []): void
     {
         dameos_db_log($dbKey, 'error', 'db_error', $message, $context);
     }
 }
 
+/* ============================================================
+ * 3. Database Credential Mapping
+ * ============================================================ */
 if (!function_exists('dameos_db_map')) {
-    /**
-     * @return array<string, array{host: string, port: string, name: string, user: string, pass: string}>
-     */
     function dameos_db_map(): array
     {
         dameos_load_env();
@@ -202,12 +195,16 @@ if (!function_exists('dameos_db_map')) {
     }
 }
 
+/* ============================================================
+ * 4. PDO Connections
+ * ============================================================ */
 if (!function_exists('get_db_connection')) {
     function get_db_connection(string $key): PDO
     {
         static $connections = [];
 
         $normalized = strtolower(trim($key));
+        // Minor: Keep backward compatibility with the DAI shorthand.
         if ($normalized === 'dai') {
             $normalized = 'dameosai';
         }
@@ -260,11 +257,48 @@ if (!function_exists('get_db_connection')) {
     }
 }
 
-// Convenience helpers for each database
-if (!function_exists('db_auth')) { function db_auth(): PDO { return get_db_connection('auth'); } }
-if (!function_exists('db_admin')) { function db_admin(): PDO { return get_db_connection('admin'); } }
-if (!function_exists('db_dameosai')) { function db_dameosai(): PDO { return get_db_connection('dameosai'); } }
-if (!function_exists('db_lms')) { function db_lms(): PDO { return get_db_connection('lms'); } }
-if (!function_exists('db_pms')) { function db_pms(): PDO { return get_db_connection('pms'); } }
-if (!function_exists('db_hrms')) { function db_hrms(): PDO { return get_db_connection('hrms'); } }
-if (!function_exists('db_support')) { function db_support(): PDO { return get_db_connection('support'); } }
+/* ============================================================
+ * 5. Database Convenience Helpers
+ * ============================================================ */
+if (!function_exists('db_auth')) {
+    function db_auth(): PDO
+    {
+        return get_db_connection('auth');
+    }
+}
+if (!function_exists('db_admin')) {
+    function db_admin(): PDO
+    {
+        return get_db_connection('admin');
+    }
+}
+if (!function_exists('db_dameosai')) {
+    function db_dameosai(): PDO
+    {
+        return get_db_connection('dameosai');
+    }
+}
+if (!function_exists('db_lms')) {
+    function db_lms(): PDO
+    {
+        return get_db_connection('lms');
+    }
+}
+if (!function_exists('db_pms')) {
+    function db_pms(): PDO
+    {
+        return get_db_connection('pms');
+    }
+}
+if (!function_exists('db_hrms')) {
+    function db_hrms(): PDO
+    {
+        return get_db_connection('hrms');
+    }
+}
+if (!function_exists('db_support')) {
+    function db_support(): PDO
+    {
+        return get_db_connection('support');
+    }
+}
