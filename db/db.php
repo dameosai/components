@@ -143,49 +143,49 @@ if (!function_exists('dameos_db_map')) {
 
         return [
             'auth' => [
-                'host' => dameos_env('AUTH_DB_HOST', 'localhost') ?? 'localhost',
+                'host' => dameos_env('AUTH_DB_HOST', '') ?? '',
                 'port' => $port,
                 'name' => dameos_env('AUTH_DB_NAME', '') ?? '',
                 'user' => dameos_env('AUTH_DB_USER', '') ?? '',
                 'pass' => dameos_env('AUTH_DB_PASS', '') ?? '',
             ],
             'admin' => [
-                'host' => dameos_env('ADMIN_DB_HOST', 'localhost') ?? 'localhost',
+                'host' => dameos_env('ADMIN_DB_HOST', '') ?? '',
                 'port' => $port,
                 'name' => dameos_env('ADMIN_DB_NAME', '') ?? '',
                 'user' => dameos_env('ADMIN_DB_USER', '') ?? '',
                 'pass' => dameos_env('ADMIN_DB_PASS', '') ?? '',
             ],
             'dameosai' => [
-                'host' => dameos_env('DAI_DB_HOST', 'localhost') ?? 'localhost',
+                'host' => dameos_env('DAI_DB_HOST', '') ?? '',
                 'port' => $port,
                 'name' => dameos_env('DAI_DB_NAME', '') ?? '',
                 'user' => dameos_env('DAI_DB_USER', '') ?? '',
                 'pass' => dameos_env('DAI_DB_PASS', '') ?? '',
             ],
             'lms' => [
-                'host' => dameos_env('LMS_DB_HOST', 'localhost') ?? 'localhost',
+                'host' => dameos_env('LMS_DB_HOST', '') ?? '',
                 'port' => $port,
                 'name' => dameos_env('LMS_DB_NAME', '') ?? '',
                 'user' => dameos_env('LMS_DB_USER', '') ?? '',
                 'pass' => dameos_env('LMS_DB_PASS', '') ?? '',
             ],
             'pms' => [
-                'host' => dameos_env('PMS_DB_HOST', 'localhost') ?? 'localhost',
+                'host' => dameos_env('PMS_DB_HOST', '') ?? '',
                 'port' => $port,
                 'name' => dameos_env('PMS_DB_NAME', '') ?? '',
                 'user' => dameos_env('PMS_DB_USER', '') ?? '',
                 'pass' => dameos_env('PMS_DB_PASS', '') ?? '',
             ],
             'hrms' => [
-                'host' => dameos_env('HRMS_DB_HOST', 'localhost') ?? 'localhost',
+                'host' => dameos_env('HRMS_DB_HOST', '') ?? '',
                 'port' => $port,
                 'name' => dameos_env('HRMS_DB_NAME', '') ?? '',
                 'user' => dameos_env('HRMS_DB_USER', '') ?? '',
                 'pass' => dameos_env('HRMS_DB_PASS', '') ?? '',
             ],
             'support' => [
-                'host' => dameos_env('SUPPORT_DB_HOST', 'localhost') ?? 'localhost',
+                'host' => dameos_env('SUPPORT_DB_HOST', '') ?? '',
                 'port' => $port,
                 'name' => dameos_env('SUPPORT_DB_NAME', '') ?? '',
                 'user' => dameos_env('SUPPORT_DB_USER', '') ?? '',
@@ -220,8 +220,8 @@ if (!function_exists('get_db_connection')) {
         }
 
         $cfg = $map[$normalized];
-        if ($cfg['name'] === '' || $cfg['user'] === '') {
-            dameos_db_log($normalized, 'error', 'config_missing', 'Database name or user is missing in .env.', [
+        if ($cfg['host'] === '' || $cfg['name'] === '' || $cfg['user'] === '') {
+            dameos_db_log($normalized, 'error', 'config_missing', 'Database host, name or user is missing in .env.', [
                 'host' => $cfg['host'],
                 'port' => $cfg['port'],
                 'dbname' => $cfg['name'],
