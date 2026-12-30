@@ -1,0 +1,161 @@
+<?php
+declare(strict_types=1);
+
+/* ============================================================
+ * 1. Dependencies
+ * ============================================================ */
+require_once dirname(__DIR__) . DIRECTORY_SEPARATOR . 'db' . DIRECTORY_SEPARATOR . 'db.php';
+
+/* ============================================================
+ * 2. Structured Logging (logs/error-message.log)
+ * ============================================================ */
+if (!function_exists('dameos_error_log')) {
+    /**
+     * @param array<string, mixed> $context
+     */
+    function dameos_error_log(string $level, string $event, string $message, array $context = []): void
+    {
+        $logDir = dameos_base_path() . DIRECTORY_SEPARATOR . 'logs';
+        if (!is_dir($logDir)) {
+            @mkdir($logDir, 0750, true);
+        }
+
+        // Minor: Strip sensitive values so user-facing error logs never leak secrets.
+        foreach (['password', 'pass', 'token', 'secret', 'otp', 'jwt', 'hash'] as $blocked) {
+            unset($context[$blocked]);
+        }
+
+        $entry = array_merge([
+            'ts'         => gmdate('Y-m-d\TH:i:s\Z'),
+            'level'      => strtolower($level),
+            'request_id' => dameos_request_id(),
+            'component'  => 'error_message',
+            'event'      => $event,
+            'message'    => $message,
+            'script'     => $_SERVER['SCRIPT_NAME'] ?? (PHP_SAPI === 'cli' ? 'cli' : 'unknown'),
+        ], $context);
+
+        $line = json_encode($entry, JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        @file_put_contents($logDir . DIRECTORY_SEPARATOR . 'error-message.log', $line, FILE_APPEND | LOCK_EX);
+    }
+}
+
+/* ============================================================
+ * 3. Centralized Message Catalog (Auth, Admin & Shared)
+ * ============================================================ */
+if (!function_exists('dameos_message_catalog')) {
+    /**
+     * @return array<string, string>
+     */
+    function dameos_message_catalog(): array
+    {
+        return [
+            // Shared
+            'generic_error'         => 'Something went wrong. Please try again.',
+            'csrf_invalid'          => 'Your session expired. Please refresh and try again.',
+            'rate_limited'          => 'Too many attempts. Please wait a moment and try again.',
+            'unauthorized'          => 'You do not have permission to perform this action.',
+            'validation_failed'     => 'Please check the highlighted fields and try again.',
+            'service_unavailable'   => 'This service is temporarily unavailable. Please try again shortly.',
+
+            // Auth
+            'invalid_credentials'   => 'Invalid email/username or password.',
+            'account_inactive'      => 'Your account is not active yet. Please verify your email.',
+            'account_suspended'     => 'Your account has been suspended. Please contact support.',
+            'recaptcha_failed'      => 'Please complete the reCAPTCHA verification.',
+            'otp_invalid'           => 'The verification code is invalid or expired.',
+            'otp_sent'              => 'A verification code has been sent.',
+            'password_mismatch'     => 'Passwords do not match.',
+            'password_updated'      => 'Your password has been updated. You can now sign in.',
+            'oauth_unavailable'     => 'Social sign-in is currently unavailable. Please use another method.',
+            'oauth_failed'          => 'Unable to complete social sign-in. Please try again.',
+
+            // Admin
+            'admin_required'        => 'Administrator access is required.',
+            'admin_saved'           => 'Changes saved successfully.',
+            'admin_deleted'         => 'Record removed successfully.',
+            'admin_not_found'       => 'The requested record could not be found.',
+            'admin_email_failed'    => 'Unable to send the email right now. Please check the SMTP log.',
+            'admin_email_sent'      => 'Email sent successfully.',
+        ];
+    }
+}
+
+if (!function_exists('dameos_error_message')) {
+    function dameos_error_message(string $key, string $fallback = ''): string
+    {
+        $catalog = dameos_message_catalog();
+        $normalized = strtolower(trim($key));
+
+        if (isset($catalog[$normalized])) {
+            return $catalog[$normalized];
+        }
+
+        return $fallback !== '' ? $fallback : $catalog['generic_error'];
+    }
+}
+
+/* ============================================================
+ * 4. Unified Session Flash Helpers & Notice Renderer
+ * ============================================================ */
+if (!function_exists('dameos_flash_set')) {
+    function dameos_flash_set(string $type, string $message): void
+    {
+        $allowed = ['error', 'success', 'warning', 'info'];
+        $safeType = in_array(strtolower(trim($type)), $allowed, true) ? strtolower(trim($type)) : 'info';
+        $_SESSION['toast_type']    = $safeType;
+        $_SESSION['toast_message'] = $message;
+    }
+}
+
+if (!function_exists('dameos_flash_consume')) {
+    /**
+     * @return array{type: string, message: string}|null
+     */
+    function dameos_flash_consume(): ?array
+    {
+        if (empty($_SESSION['toast_message'])) {
+            return null;
+        }
+
+        $allowed = ['error', 'success', 'warning', 'info'];
+        $rawType = strtolower(trim((string) ($_SESSION['toast_type'] ?? 'info')));
+        $notice = [
+            'type'    => in_array($rawType, $allowed, true) ? $rawType : 'info',
+            'message' => (string) $_SESSION['toast_message'],
+        ];
+
+        unset($_SESSION['toast_message'], $_SESSION['toast_type']);
+        return $notice;
+    }
+}
+
+if (!function_exists('dameos_render_notice')) {
+    function dameos_render_notice(string $type, string $message): string
+    {
+        $message = trim($message);
+        if ($message === '') {
+            return '';
+        }
+
+        $styles = [
+            'error'   => 'border-color:#fecaca;background:#fef2f2;color:#991b1b;',
+            'success' => 'border-color:#bbf7d0;background:#f0fdf4;color:#166534;',
+            'warning' => 'border-color:#fde68a;background:#fffbeb;color:#92400e;',
+            'info'    => 'border-color:#bfdbfe;background:#eff6ff;color:#1e40af;',
+        ];
+
+        $safeType = array_key_exists(strtolower(trim($type)), $styles) ? strtolower(trim($type)) : 'info';
+        $role     = $safeType === 'error' ? 'alert' : 'status';
+        $escMsg   = htmlspecialchars($message, ENT_QUOTES, 'UTF-8');
+
+        // Minor: Inline palette guarantees consistent look across auth and admin pages.
+        return sprintf(
+            '<div class="dameos-notice dameos-notice-%s" role="%s" aria-live="polite" style="display:flex;align-items:flex-start;gap:10px;padding:12px 14px;border:1px solid;border-radius:12px;font-size:13px;line-height:1.45;margin-bottom:16px;%s"><span>%s</span></div>',
+            $safeType,
+            $role,
+            $styles[$safeType],
+            $escMsg
+        );
+    }
+}
