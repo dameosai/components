@@ -59,16 +59,26 @@ if (!function_exists('dameos_message_catalog')) {
             'service_unavailable'   => 'This service is temporarily unavailable. Please try again shortly.',
 
             // Auth
-            'invalid_credentials'   => 'Invalid email/username or password.',
-            'account_inactive'      => 'Your account is not active yet. Please verify your email.',
-            'account_suspended'     => 'Your account has been suspended. Please contact support.',
-            'recaptcha_failed'      => 'Please complete the reCAPTCHA verification.',
-            'otp_invalid'           => 'The verification code is invalid or expired.',
-            'otp_sent'              => 'A verification code has been sent.',
-            'password_mismatch'     => 'Passwords do not match.',
-            'password_updated'      => 'Your password has been updated. You can now sign in.',
-            'oauth_unavailable'     => 'Social sign-in is currently unavailable. Please use another method.',
-            'oauth_failed'          => 'Unable to complete social sign-in. Please try again.',
+            'invalid_credentials'     => 'Invalid email/username or password.',
+            'account_inactive'        => 'Your account is not active yet. Please verify your email.',
+            'account_suspended'       => 'Your account has been suspended. Please contact support.',
+            'account_activated'       => 'Your account has been activated. You can now sign in.',
+            'account_already_active'  => 'Your account is already activated. Please sign in.',
+            'activation_expired'      => 'This activation link has expired or is invalid.',
+            'recaptcha_failed'        => 'Please complete the reCAPTCHA verification.',
+            'otp_invalid'             => 'The verification code is invalid or expired.',
+            'otp_sent'                => 'A verification code has been sent.',
+            'password_mismatch'       => 'Passwords do not match.',
+            'password_updated'        => 'Your password has been updated. You can now sign in.',
+            'oauth_unavailable'       => 'Social sign-in is currently unavailable. Please use another method.',
+            'oauth_failed'            => 'Unable to complete social sign-in. Please try again.',
+            'unsupported_provider'    => 'The selected sign-in provider is not supported.',
+            'provider_not_configured' => 'This sign-in provider is not configured yet.',
+            'oauth_cancelled'         => 'Social sign-in was cancelled. Please try again.',
+            'oauth_invalid_state'     => 'Your sign-in session expired or could not be verified.',
+            'oauth_token_failed'      => 'Unable to verify your social sign-in response.',
+            'oauth_profile_failed'    => 'Unable to retrieve your account profile from the provider.',
+            'oauth_ok'                => 'Social account verified successfully.',
 
             // Admin
             'admin_required'        => 'Administrator access is required.',
@@ -157,5 +167,19 @@ if (!function_exists('dameos_render_notice')) {
             $styles[$safeType],
             $escMsg
         );
+    }
+}
+
+if (!function_exists('dameos_render_flash_notice')) {
+    /**
+     * Consumes the session flash message (if any) and renders it with dameos_render_notice().
+     */
+    function dameos_render_flash_notice(): string
+    {
+        $notice = dameos_flash_consume();
+        if ($notice === null) {
+            return '';
+        }
+        return dameos_render_notice($notice['type'], $notice['message']);
     }
 }
