@@ -61,7 +61,7 @@ if (!is_dir($centralLogDir)) {
 }
 
 /* ------------------------------------------------------------
- * 4. Environment-Driven Portal & Site URL Helpers
+ * 4. Environment-Driven Portal & Site URL Helpers (No Defaults)
  * ------------------------------------------------------------ */
 if (!function_exists('dameos_site_url')) {
     function dameos_site_url(string $envKey, string $path = ''): string
@@ -69,9 +69,30 @@ if (!function_exists('dameos_site_url')) {
         $base  = rtrim(trim((string) (dameos_env($envKey, '') ?? '')), '/');
         $clean = ltrim($path, '/');
         if ($base === '') {
-            return $clean === '' ? '/' : '/' . $clean;
+            return $clean === '' ? '' : $clean;
         }
         return $clean === '' ? $base . '/' : $base . '/' . $clean;
+    }
+}
+
+if (!function_exists('dameos_portal_urls')) {
+    /**
+     * Returns all portal URLs strictly from centralized .env (no hardcoded fallbacks).
+     *
+     * @return array<string, string>
+     */
+    function dameos_portal_urls(): array
+    {
+        return [
+            'site'     => dameos_site_url('SITE_URL'),
+            'auth'     => dameos_site_url('AUTH_SITE_URL'),
+            'admin'    => dameos_site_url('ADMIN_SITE_URL'),
+            'policies' => dameos_site_url('POLICIES_SITE_URL'),
+            'lms'      => dameos_site_url('LMS_SITE_URL'),
+            'pms'      => dameos_site_url('PMS_SITE_URL'),
+            'hrms'     => dameos_site_url('HRMS_SITE_URL'),
+            'support'  => dameos_site_url('SUPPORT_SITE_URL'),
+        ];
     }
 }
 
@@ -132,7 +153,7 @@ if (!function_exists('dai_admin_url')) {
 }
 
 /* ------------------------------------------------------------
- * 5. Shared Database Accessors (Delegating to db.php)
+ * 5. Shared Database Accessors & DB Settings Loader (via db.php)
  * ------------------------------------------------------------ */
 if (!function_exists('dai_db')) {
     function dai_db(): PDO
@@ -141,10 +162,42 @@ if (!function_exists('dai_db')) {
     }
 }
 
+if (!function_exists('auth_db')) {
+    function auth_db(): PDO
+    {
+        return get_db_connection('auth');
+    }
+}
+
+if (!function_exists('admin_db')) {
+    function admin_db(): PDO
+    {
+        return get_db_connection('admin');
+    }
+}
+
 if (!function_exists('lms_db')) {
     function lms_db(): PDO
     {
         return get_db_connection('lms');
+    }
+}
+
+if (!function_exists('dameos_load_site_settings')) {
+    /**
+     * Loads key/value settings strictly from the database `settings` table.
+     *
+     * @return array<string, string>
+     */
+    function dameos_load_site_settings(?PDO $pdo = null): array
+    {
+        try {
+            $conn = $pdo ?? dai_db();
+            $rows = $conn->query('SELECT setting_key, setting_value FROM settings')->fetchAll(PDO::FETCH_KEY_PAIR);
+            return is_array($rows) ? $rows : [];
+        } catch (Throwable $e) {
+            return [];
+        }
     }
 }
 
@@ -4735,4 +4788,28 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
     ];
 }
     /* === END LMS HELPERS === */
+} elseif ($activePortal === 'auth') {
+    // Auth portal uses auth_db() / dai_db() and all shared modules loaded above.
+    if (session_status() === PHP_SESSION_NONE) {
+        session_set_cookie_params([
+            'lifetime' => 0,
+            'path'     => '/',
+            'secure'   => dameos_is_https(),
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+        @session_start();
+    }
+} elseif ($activePortal === 'admin') {
+    // Admin portal uses admin_db() / dai_db() and all shared modules loaded above.
+    if (session_status() === PHP_SESSION_NONE) {
+        session_set_cookie_params([
+            'lifetime' => 0,
+            'path'     => '/',
+            'secure'   => dameos_is_https(),
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+        @session_start();
+    }
 }
