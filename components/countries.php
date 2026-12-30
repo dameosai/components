@@ -870,3 +870,85 @@ if (!function_exists('dameos_country_currency_catalog')) {
         return $catalog;
     }
 }
+
+/* ============================================================
+ * Locale Preference, Cookie & Slug Helpers
+ * (Merged from components/components/locale.php)
+ * ============================================================ */
+if (!function_exists('dameos_resolve_locale_preference')) {
+    /**
+     * Validates a requested country + currency against the centralized catalog.
+     *
+     * @param array<string, array<string, mixed>> $enabledCurrencies
+     * @return array{country: string, country_name: string, currency: string, symbol: string}|null
+     */
+    function dameos_resolve_locale_preference(
+        string $rawCountry,
+        string $rawCurrency,
+        array $enabledCurrencies,
+        string $baseCurrencyCode,
+        string $baseCurrencySymbol = ''
+    ): ?array {
+        $catalog  = dameos_country_currency_catalog();
+        $country  = strtoupper((string) preg_replace('/[^A-Z]/i', '', $rawCountry));
+        $currency = strtoupper((string) preg_replace('/[^A-Z]/i', '', $rawCurrency));
+
+        if (!isset($catalog[$country])) {
+            return null;
+        }
+
+        if (!isset($enabledCurrencies[$currency])) {
+            $mapped   = $catalog[$country]['currency'];
+            $currency = isset($enabledCurrencies[$mapped]) ? $mapped : $baseCurrencyCode;
+        }
+
+        return [
+            'country'      => $country,
+            'country_name' => $catalog[$country]['name'],
+            'currency'     => $currency,
+            'symbol'       => (string) ($enabledCurrencies[$currency]['symbol'] ?? $baseCurrencySymbol),
+        ];
+    }
+}
+
+if (!function_exists('dameos_normalize_locale_return_path')) {
+    /**
+     * Strips any existing leading 2-letter country slug and identifies reserved paths.
+     *
+     * @return array{path: string, skip_prefix: bool}
+     */
+    function dameos_normalize_locale_return_path(string $rawPath): array
+    {
+        $path = trim($rawPath, '/');
+        $path = (string) preg_replace('#^[a-z]{2}(?:/|$)#i', '', $path);
+        if (preg_match('#^index(?:\.php)?$#i', $path) === 1) {
+            $path = '';
+        }
+
+        $skipPrefix = preg_match('#^(admin|auth|api|assets|uploads|system|logs)(?:/|$)#i', $path) === 1;
+
+        return [
+            'path'        => $path,
+            'skip_prefix' => $skipPrefix,
+        ];
+    }
+}
+
+if (!function_exists('dameos_set_locale_cookies')) {
+    /**
+     * Persists country/currency selection cookies for 1 year.
+     */
+    function dameos_set_locale_cookies(string $country, string $currency, bool $isSecure): void
+    {
+        $opts = [
+            'expires'  => time() + (365 * 86400),
+            'path'     => '/',
+            'secure'   => $isSecure,
+            'httponly' => false,
+            'samesite' => 'Lax',
+        ];
+        setcookie('dameosai_country', $country, $opts);
+        setcookie('dameosai_currency', $currency, $opts);
+        setcookie('dameosai_locale_chosen', '1', $opts);
+    }
+}
