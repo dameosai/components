@@ -838,3 +838,35 @@ if (!function_exists('dameos_country_languages')) {
         return $map[strtoupper(trim($iso))] ?? ['en'];
     }
 }
+
+/* ============================================================
+ * Compatibility Catalog: Country -> Name, Currency & Region
+ * (Merged from DameosAI/assets/helper/world_countries.php)
+ * ============================================================ */
+if (!function_exists('dameos_country_currency_catalog')) {
+    /**
+     * @return array<string, array{name: string, currency: string, currency_name: string, symbol: string, region: string}>
+     */
+    function dameos_country_currency_catalog(): array
+    {
+        static $catalog = null;
+        if ($catalog !== null) {
+            return $catalog;
+        }
+
+        $catalog = [];
+        foreach (dameos_get_countries() as $country) {
+            $iso  = strtoupper($country['iso']);
+            $curr = dameos_country_currency($iso);
+            $catalog[$iso] = [
+                'name'          => $country['name'],
+                'currency'      => $curr['code'] !== '' ? $curr['code'] : 'USD',
+                'currency_name' => $curr['name'] !== '' ? $curr['name'] : 'US Dollar',
+                'symbol'        => $curr['symbol'] !== '' ? $curr['symbol'] : '$',
+                'region'        => dameos_country_region($iso),
+            ];
+        }
+
+        return $catalog;
+    }
+}
