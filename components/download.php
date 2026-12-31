@@ -9,7 +9,8 @@ if (function_exists('apache_setenv')) {
     @apache_setenv('no-gzip', '1');
 }
 
-require_once dirname(__DIR__, 2) . '/db/config.php';
+if (!defined('DAMEOS_PORTAL')) { define('DAMEOS_PORTAL', 'dameosai'); }
+require_once dirname(__DIR__) . '/db/config.php';
 $base_url = app_base_url();
 $project_root = dirname(__DIR__, 2);
 

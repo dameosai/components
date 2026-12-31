@@ -2,7 +2,10 @@
 /**
  * Dameosai - Private Uploads Media Proxy
  */
-require_once dirname(__DIR__, 2) . '/db/config.php';
+if (!defined('DAMEOS_PORTAL')) {
+    define('DAMEOS_PORTAL', 'dameosai');
+}
+require_once dirname(__DIR__) . '/db/config.php';
 
 // 1. Validate requested path
 $rel = trim(str_replace('\\', '/', (string)($_GET['path'] ?? '')));

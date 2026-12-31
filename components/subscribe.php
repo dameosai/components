@@ -2,7 +2,10 @@
 /**
  * Dameosai - Newsletter Subscribe Handler
  */
-require_once dirname(__DIR__, 2) . '/db/config.php';
+if (!defined('DAMEOS_PORTAL')) {
+    define('DAMEOS_PORTAL', 'dameosai');
+}
+require_once dirname(__DIR__) . '/db/config.php';
 
 function subscribe_return_url(string $state): string
 {
