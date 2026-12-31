@@ -1128,7 +1128,7 @@ function safe_http_url(string $url): ?string {
 function private_uploads_root(): string {
     $env_dir = trim((string)($_ENV['PRIVATE_UPLOADS_DIR'] ?? ''));
     if ($env_dir !== '') {
-        return rtrim($env_dir, '/\');
+        return rtrim($env_dir, '/\\');
     }
     return '/home/sites/31a/f/ff536b85a5/uploads';
 }
