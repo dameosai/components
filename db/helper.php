@@ -113,11 +113,11 @@ if (!function_exists('dameos_load_site_settings')) {
     function dameos_load_site_settings(?PDO $pdo = null): array
     {
         try {
-            $conn = $pdo ?? dai_db();
+            $conn = $pdo ?? admin_db();
             $rows = $conn->query('SELECT setting_key, setting_value FROM settings')->fetchAll(PDO::FETCH_KEY_PAIR);
             return is_array($rows) ? $rows : [];
         } catch (Throwable $e) {
-            dameos_write_log('config', 'warning', 'settings_load_failed', 'Unable to read settings table.', ['error' => $e->getMessage()]);
+            dameos_write_log('config', 'warning', 'settings_load_failed', 'Unable to read settings table from admin DB.', ['error' => $e->getMessage()]);
             return [];
         }
     }
@@ -4412,7 +4412,7 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
 }
     /* === END LMS HELPERS === */
 } elseif ($activePortal === 'auth') {
-    // Auth portal uses auth_db() / dai_db() and all shared modules loaded above.
+    // Auth portal uses auth_db() and all shared modules loaded above.
     if (session_status() === PHP_SESSION_NONE) {
         session_set_cookie_params([
             'lifetime' => 0,
@@ -4422,6 +4422,265 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
             'samesite' => 'Lax',
         ]);
         @session_start();
+    }
+
+    if (!function_exists('dameos_auth_csrf_token')) {
+        function dameos_auth_csrf_token(): string
+        {
+            if (empty($_SESSION['auth_csrf_token'])) {
+                $_SESSION['auth_csrf_token'] = bin2hex(random_bytes(32));
+            }
+            return (string) $_SESSION['auth_csrf_token'];
+        }
+    }
+
+    if (!function_exists('dameos_auth_verify_csrf')) {
+        function dameos_auth_verify_csrf(string $submitted): bool
+        {
+            $expected = (string) ($_SESSION['auth_csrf_token'] ?? '');
+            return $expected !== '' && $submitted !== '' && hash_equals($expected, $submitted);
+        }
+    }
+
+    if (!function_exists('dameos_auth_find_user')) {
+        /** @return array<string, mixed>|null */
+        function dameos_auth_find_user(string $identifier): ?array
+        {
+            $id = trim($identifier);
+            if ($id === '') {
+                return null;
+            }
+            try {
+                $stmt = auth_db()->prepare('SELECT * FROM users WHERE email = ? OR username = ? LIMIT 1');
+                $stmt->execute([strtolower($id), $id]);
+                $row = $stmt->fetch(PDO::FETCH_ASSOC);
+                return is_array($row) ? $row : null;
+            } catch (Throwable $e) {
+                dameos_write_log('auth-db', 'error', 'find_user_failed', 'Database lookup failed.', ['error' => $e->getMessage()]);
+                return null;
+            }
+        }
+    }
+
+    if (!function_exists('dameos_auth_verify_login')) {
+        /**
+         * Verifies credentials against `users` table (Argon2id/password_verify).
+         * @return array{ok: bool, code: string, user: array<string, mixed>|null}
+         */
+        function dameos_auth_verify_login(string $identifier, string $password): array
+        {
+            $user = dameos_auth_find_user($identifier);
+            if ($user === null || $password === '') {
+                dameos_write_log('auth-login', 'warning', 'login_failed', 'User not found or empty password.');
+                return ['ok' => false, 'code' => 'invalid_credentials', 'user' => null];
+            }
+
+            $storedHash = (string) ($user['password'] ?? '');
+            $verified   = function_exists('dameos_verify_password')
+                ? dameos_verify_password($password, $storedHash)
+                : password_verify($password, $storedHash);
+
+            if (!$verified) {
+                try {
+                    auth_db()->prepare('UPDATE users SET failed_attempts = failed_attempts + 1 WHERE id = ?')
+                        ->execute([$user['id']]);
+                } catch (Throwable $e) {
+                    // Do not fail auth response on counter update error.
+                }
+                dameos_write_log('auth-login', 'warning', 'login_failed', 'Invalid password.', ['user_id' => (string) $user['id']]);
+                return ['ok' => false, 'code' => 'invalid_credentials', 'user' => null];
+            }
+
+            $status = strtolower(trim((string) ($user['status'] ?? 'active')));
+            if ($status === 'suspended' || $status === 'banned') {
+                return ['ok' => false, 'code' => 'account_suspended', 'user' => null];
+            }
+            if ($status === 'inactive' || $status === 'pending') {
+                return ['ok' => false, 'code' => 'account_inactive', 'user' => null];
+            }
+
+            // Reset failed attempts & upgrade password hash if needed
+            try {
+                if (function_exists('dameos_hash_password') && password_needs_rehash($storedHash, PASSWORD_ARGON2ID)) {
+                    $newHash = dameos_hash_password($password);
+                    auth_db()->prepare('UPDATE users SET password = ?, failed_attempts = 0 WHERE id = ?')
+                        ->execute([$newHash, $user['id']]);
+                } else {
+                    auth_db()->prepare('UPDATE users SET failed_attempts = 0 WHERE id = ?')
+                        ->execute([$user['id']]);
+                }
+            } catch (Throwable $e) {
+                // Non-fatal.
+            }
+
+            return ['ok' => true, 'code' => 'ok', 'user' => $user];
+        }
+    }
+
+    if (!function_exists('dameos_auth_create_session')) {
+        /**
+         * Creates a persisted `user_sessions` row and rotates PHP session ID.
+         * @param array<string, mixed> $user
+         */
+        function dameos_auth_create_session(array $user, int $ttlSeconds = 86400): bool
+        {
+            $userId       = (string) ($user['id'] ?? '');
+            $sessionToken = bin2hex(random_bytes(32));
+            $expiresAt    = gmdate('Y-m-d H:i:s', time() + max(300, $ttlSeconds));
+            $ip           = (string) ($_SERVER['HTTP_CF_CONNECTING_IP'] ?? $_SERVER['REMOTE_ADDR'] ?? '');
+            $ua           = substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255);
+
+            try {
+                auth_db()->prepare(
+                    'INSERT INTO user_sessions (user_id, session_token, ip_address, user_agent, expires_at) VALUES (?, ?, ?, ?, ?)'
+                )->execute([$userId, hash('sha256', $sessionToken), $ip, $ua, $expiresAt]);
+            } catch (Throwable $e) {
+                dameos_write_log('auth-login', 'error', 'session_insert_failed', 'Failed creating user_sessions row.', ['error' => $e->getMessage()]);
+                return false;
+            }
+
+            @session_regenerate_id(true);
+            $_SESSION['auth_user_id']       = $userId;
+            $_SESSION['auth_user_role']     = (string) ($user['role'] ?? 'user');
+            $_SESSION['auth_session_token'] = $sessionToken;
+
+            dameos_write_log('auth-login', 'info', 'login_succeeded', 'User session created.', ['user_id' => $userId]);
+            return true;
+        }
+    }
+
+    if (!function_exists('dameos_auth_register_user')) {
+        /**
+         * Registers a new inactive user account pending activation.
+         * @param array<string, string> $data
+         * @return array{ok: bool, code: string, user_id: string, activation_token: string}
+         */
+        function dameos_auth_register_user(array $data): array
+        {
+            $firstName = trim((string) ($data['first_name'] ?? ''));
+            $lastName  = trim((string) ($data['last_name'] ?? ''));
+            $username  = trim((string) ($data['username'] ?? ''));
+            $email     = strtolower(trim((string) ($data['email'] ?? '')));
+            $phone     = trim((string) ($data['phone'] ?? ''));
+            $password  = (string) ($data['password'] ?? '');
+            $confirm   = (string) ($data['confirm_password'] ?? '');
+
+            if ($firstName === '' || $lastName === '' || $username === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                return ['ok' => false, 'code' => 'validation_failed', 'user_id' => '', 'activation_token' => ''];
+            }
+            if (strlen($password) < 8 || $password !== $confirm) {
+                return ['ok' => false, 'code' => $password !== $confirm ? 'password_mismatch' : 'validation_failed', 'user_id' => '', 'activation_token' => ''];
+            }
+
+            try {
+                $conn = auth_db();
+                $dup  = $conn->prepare('SELECT id FROM users WHERE email = ? OR username = ? LIMIT 1');
+                $dup->execute([$email, $username]);
+                if ($dup->fetchColumn() !== false) {
+                    return ['ok' => false, 'code' => 'validation_failed', 'user_id' => '', 'activation_token' => ''];
+                }
+
+                $userId = 'dai' . substr(bin2hex(random_bytes(4)), 0, 6);
+                $hash   = function_exists('dameos_hash_password')
+                    ? dameos_hash_password($password)
+                    : password_hash($password, PASSWORD_ARGON2ID);
+                $fullName = trim($firstName . ' ' . $lastName);
+                $actToken = bin2hex(random_bytes(32));
+                $actHash  = hash('sha256', $actToken);
+
+                $conn->prepare(
+                    'INSERT INTO users (id, first_name, last_name, name, username, email, phone_no, password, role, status, activation_token, activation_expires_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 24 HOUR))'
+                )->execute([$userId, $firstName, $lastName, $fullName, $username, $email, $phone, $hash, 'user', 'inactive', $actHash]);
+
+                dameos_write_log('auth-signup', 'info', 'signup_succeeded', 'User registered pending activation.', ['user_id' => $userId]);
+                return ['ok' => true, 'code' => 'otp_sent', 'user_id' => $userId, 'activation_token' => $actToken];
+            } catch (Throwable $e) {
+                dameos_write_log('auth-signup', 'error', 'signup_failed', 'Database error during registration.', ['error' => $e->getMessage()]);
+                return ['ok' => false, 'code' => 'generic_error', 'user_id' => '', 'activation_token' => ''];
+            }
+        }
+    }
+
+    if (!function_exists('dameos_auth_activate_account')) {
+        /**
+         * Activates a user account from a 24-hour activation token.
+         * @return array{state: string, code: string}
+         */
+        function dameos_auth_activate_account(string $rawToken): array
+        {
+            $token = trim($rawToken);
+            if ($token === '') {
+                return ['state' => 'expired', 'code' => 'activation_expired'];
+            }
+            $hash = hash('sha256', $token);
+            try {
+                $conn = auth_db();
+                $stmt = $conn->prepare('SELECT id, status, activation_expires_at FROM users WHERE activation_token = ? LIMIT 1');
+                $stmt->execute([$hash]);
+                $row = $stmt->fetch(PDO::FETCH_ASSOC);
+                if (!is_array($row)) {
+                    return ['state' => 'expired', 'code' => 'activation_expired'];
+                }
+                if (strtolower((string) ($row['status'] ?? '')) === 'active') {
+                    return ['state' => 'active', 'code' => 'account_already_active'];
+                }
+                if (!empty($row['activation_expires_at']) && strtotime((string) $row['activation_expires_at']) < time()) {
+                    return ['state' => 'expired', 'code' => 'activation_expired'];
+                }
+
+                $conn->prepare("UPDATE users SET status = 'active', activation_token = NULL, activation_expires_at = NULL WHERE id = ?")
+                    ->execute([$row['id']]);
+                dameos_write_log('auth-activate', 'info', 'account_activated', 'Account activated.', ['user_id' => (string) $row['id']]);
+                return ['state' => 'active', 'code' => 'account_activated'];
+            } catch (Throwable $e) {
+                dameos_write_log('auth-activate', 'error', 'activation_failed', 'Activation query failed.', ['error' => $e->getMessage()]);
+                return ['state' => 'expired', 'code' => 'activation_expired'];
+            }
+        }
+    }
+
+    if (!function_exists('dameos_auth_reset_password')) {
+        /**
+         * Verifies OTP from session challenge, updates Argon2id password, and revokes sessions.
+         * @return array{ok: bool, code: string}
+         */
+        function dameos_auth_reset_password(string $identifier, string $otp, string $newPassword, string $confirmPassword): array
+        {
+            if (strlen($newPassword) < 8 || $newPassword !== $confirmPassword) {
+                return ['ok' => false, 'code' => $newPassword !== $confirmPassword ? 'password_mismatch' : 'validation_failed'];
+            }
+
+            $stored = $_SESSION['auth_reset_otp'] ?? null;
+            if (
+                !is_array($stored)
+                || time() > (int) ($stored['expires_at'] ?? 0)
+                || !hash_equals((string) ($stored['otp_hash'] ?? ''), hash('sha256', trim($otp)))
+            ) {
+                dameos_write_log('auth-forgot-password', 'warning', 'otp_invalid', 'Invalid or expired password reset OTP.');
+                return ['ok' => false, 'code' => 'otp_invalid'];
+            }
+
+            $user = dameos_auth_find_user($identifier);
+            if ($user === null) {
+                return ['ok' => false, 'code' => 'invalid_credentials'];
+            }
+
+            try {
+                $conn = auth_db();
+                $hash = function_exists('dameos_hash_password')
+                    ? dameos_hash_password($newPassword)
+                    : password_hash($newPassword, PASSWORD_ARGON2ID);
+                $conn->prepare('UPDATE users SET password = ?, failed_attempts = 0 WHERE id = ?')->execute([$hash, $user['id']]);
+                $conn->prepare('DELETE FROM user_sessions WHERE user_id = ?')->execute([$user['id']]);
+                unset($_SESSION['auth_reset_otp']);
+                dameos_write_log('auth-forgot-password', 'info', 'password_updated', 'Password reset completed.', ['user_id' => (string) $user['id']]);
+                return ['ok' => true, 'code' => 'password_updated'];
+            } catch (Throwable $e) {
+                dameos_write_log('auth-forgot-password', 'error', 'reset_failed', 'Failed updating password.', ['error' => $e->getMessage()]);
+                return ['ok' => false, 'code' => 'generic_error'];
+            }
+        }
     }
 } elseif ($activePortal === 'admin') {
     // Admin portal uses admin_db() / dai_db() and all shared modules loaded above.
