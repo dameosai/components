@@ -878,8 +878,8 @@ $jwt_exp = (int)($_ENV['JWT_EXPIRATION'] ?? 86400);
 try {
     $pdo = get_db_connection('dai');
     // Schema managed via SQL files in md/database/ (no runtime ALTER TABLE).
-} catch (PDOException $e) {
-    error_log('Database connection error: ' . $e->getMessage());
+} catch (Throwable $e) {
+    dameos_write_log('config', 'error', 'dai_db_connect_failed', 'Database connection failed during DameosAI bootstrap.', ['error' => $e->getMessage()]);
     if (defined('DAMEOS_APP_ROOT') && is_file(DAMEOS_APP_ROOT . '/system/errors/503.php')) { require DAMEOS_APP_ROOT . '/system/errors/503.php'; } else { http_response_code(503); echo 'Service Temporarily Unavailable'; }
     exit;
 }
