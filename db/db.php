@@ -302,3 +302,87 @@ if (!function_exists('db_support')) {
         return get_db_connection('support');
     }
 }
+
+/* ============================================================
+ * 5. Table-Aware Routing PDO Proxy (for multi-DB admin pages)
+ * ============================================================ */
+if (!class_exists('DameosRoutingPDO')) {
+    class DameosRoutingPDO
+    {
+        private string $defaultKey;
+        private ?PDO $lastConn = null;
+
+        public function __construct(string $defaultKey = 'dai')
+        {
+            $this->defaultKey = $defaultKey;
+        }
+
+        private function resolveForSql(string $sql): PDO
+        {
+            if (preg_match('/\b(?:FROM|INTO|UPDATE|TRUNCATE(?:\s+TABLE)?)\s+`?([a-zA-Z0-9_]+)`?/i', $sql, $m)) {
+                $table = strtolower($m[1]);
+                if (function_exists('dameos_db_for_table')) {
+                    $conn = dameos_db_for_table($table);
+                    $this->lastConn = $conn;
+                    return $conn;
+                }
+            }
+            $conn = get_db_connection($this->defaultKey);
+            $this->lastConn = $conn;
+            return $conn;
+        }
+
+        /** @param array<int, mixed> $options */
+        public function prepare(string $query, array $options = []): PDOStatement|false
+        {
+            return $this->resolveForSql($query)->prepare($query, $options);
+        }
+
+        public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): PDOStatement|false
+        {
+            $conn = $this->resolveForSql($query);
+            return $fetchMode === null ? $conn->query($query) : $conn->query($query, $fetchMode, ...$fetchModeArgs);
+        }
+
+        public function exec(string $statement): int|false
+        {
+            return $this->resolveForSql($statement)->exec($statement);
+        }
+
+        public function lastInsertId(?string $name = null): string|false
+        {
+            $conn = $this->lastConn ?? get_db_connection($this->defaultKey);
+            return $name === null ? $conn->lastInsertId() : $conn->lastInsertId($name);
+        }
+
+        public function beginTransaction(): bool
+        {
+            $conn = $this->lastConn ?? get_db_connection($this->defaultKey);
+            return $conn->beginTransaction();
+        }
+
+        public function commit(): bool
+        {
+            $conn = $this->lastConn ?? get_db_connection($this->defaultKey);
+            return $conn->commit();
+        }
+
+        public function rollBack(): bool
+        {
+            $conn = $this->lastConn ?? get_db_connection($this->defaultKey);
+            return $conn->rollBack();
+        }
+
+        public function inTransaction(): bool
+        {
+            $conn = $this->lastConn ?? get_db_connection($this->defaultKey);
+            return $conn->inTransaction();
+        }
+
+        public function quote(string $string, int $type = PDO::PARAM_STR): string|false
+        {
+            $conn = $this->lastConn ?? get_db_connection($this->defaultKey);
+            return $conn->quote($string, $type);
+        }
+    }
+}

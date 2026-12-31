@@ -139,7 +139,7 @@ if (!function_exists('dameos_db_table_map')) {
             'auth'    => ['users', 'user_data', 'addresses', 'user_sessions', 'password_resets', 'rate_limits', 'social_logins', 'captcha_settings', 'roles', 'role_portal_permissions'],
             'admin'   => ['settings', 'rapid_gateway_webhook_events', 'policies', 'companies', 'page_meta', 'social_links', 'team_members', 'technologies', 'password_resets', 'navigation_menus', 'features', 'activity_logs'],
             'dai'     => ['api_keys', 'blog_categories', 'blog_posts', 'blog_tags', 'blog_post_tags', 'services', 'cart', 'coupons', 'custom_services', 'favorites', 'license_verification_logs', 'orders', 'order_items', 'product_keys', 'project_categories', 'project_stacks', 'quote_requests', 'subscribers', 'testimonials'],
-            'lms'     => ['learning_programs', 'learning_applications'],
+            'lms'     => ['learning_programs', 'learning_applications', 'lms_user_roles', 'lms_categories', 'lms_courses', 'lms_course_sections', 'lms_lessons', 'lms_enrollments', 'lms_lesson_progress', 'lms_assignments', 'lms_assignment_submissions', 'lms_quizzes', 'lms_quiz_questions', 'lms_quiz_attempts', 'lms_certificates', 'lms_notifications', 'lms_settings'],
             'hrms'    => ['user_experience', 'user_education', 'internships', 'internship_positions'],
             'pms'     => ['pms_projects', 'pms_project_members', 'pms_tasks', 'pms_milestones'],
             'support' => ['messages', 'support_tickets', 'support_ticket_replies', 'sent_emails'],
@@ -267,6 +267,74 @@ if (!function_exists('h')) {
     function h(?string $value): string
     {
         return htmlspecialchars($value ?? '', ENT_QUOTES, 'UTF-8');
+    }
+}
+
+if (!function_exists('dameos_session_cookie_domain')) {
+    /**
+     * Returns '.dameosai.com' on production dameosai.com & subdomains so SSO sessions
+     * work seamlessly across auth, admin, dameosai, lms, hrms, pms, support, policies.
+     * Returns '' on localhost / 127.0.0.1 / IP addresses.
+     */
+    function dameos_session_cookie_domain(): string
+    {
+        $configured = trim((string) (dameos_env('SESSION_COOKIE_DOMAIN', '') ?? ''));
+        if ($configured !== '') {
+            return $configured;
+        }
+        $host = strtolower(trim((string) ($_SERVER['HTTP_HOST'] ?? '')));
+        $host = preg_replace('/:\d+$/', '', $host) ?? '';
+        if ($host === '' || $host === 'localhost' || filter_var($host, FILTER_VALIDATE_IP) !== false) {
+            return '';
+        }
+        if ($host === 'dameosai.com' || str_ends_with($host, '.dameosai.com')) {
+            return '.dameosai.com';
+        }
+        return '';
+    }
+}
+
+if (!function_exists('dameos_start_session')) {
+    /**
+     * Unified cross-subdomain session bootstrapper for every DameosAI portal.
+     */
+    function dameos_start_session(): void
+    {
+        if (PHP_SAPI === 'cli' || session_status() !== PHP_SESSION_NONE) {
+            return;
+        }
+
+        // Shared session save directory outside public_html on live hosting
+        $baseDir = function_exists('dameos_base_path') ? dameos_base_path() : '';
+        if ($baseDir !== '' && is_file($baseDir . DIRECTORY_SEPARATOR . '.env')) {
+            $sessDir = $baseDir . DIRECTORY_SEPARATOR . 'sessions';
+            if (!is_dir($sessDir)) {
+                @mkdir($sessDir, 0700, true);
+            }
+            if (is_dir($sessDir) && is_writable($sessDir)) {
+                @session_save_path($sessDir);
+            }
+        }
+
+        $cookieName = trim((string) (dameos_env('SESSION_COOKIE_NAME', 'DAMEOSAISESSID') ?? 'DAMEOSAISESSID'));
+        if ($cookieName === '') {
+            $cookieName = 'DAMEOSAISESSID';
+        }
+
+        @ini_set('session.use_only_cookies', '1');
+        @ini_set('session.use_strict_mode', '1');
+        @ini_set('session.cookie_httponly', '1');
+        @session_name($cookieName);
+
+        session_set_cookie_params([
+            'lifetime' => 0,
+            'path'     => '/',
+            'domain'   => dameos_session_cookie_domain(),
+            'secure'   => dameos_is_https(),
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+        @session_start();
     }
 }
 
@@ -1065,27 +1133,7 @@ function get_client_ip(): string {
 $is_secure_conn = is_https_connection();
 
 if (session_status() === PHP_SESSION_NONE) {
-    // Avoid collisions with PHPSESSID used by other applications on shared hosts.
-    session_name('DAMEOSAISESSID');
-    // Prevent session ID passing in URL
-    ini_set('session.use_only_cookies', 1);
-    ini_set('session.use_strict_mode', 1);
-    // Protect session cookies from JavaScript access (XSS defense)
-    ini_set('session.cookie_httponly', 1);
-    // Use Lax SameSite for cookies
-    if (PHP_VERSION_ID >= 70300) {
-        session_set_cookie_params([
-            'lifetime' => 0,
-            'path' => '/',
-            'domain' => '',
-            'secure' => $is_secure_conn,
-            'httponly' => true,
-            'samesite' => 'Lax'
-        ]);
-    } else {
-        session_set_cookie_params(0, '/; SameSite=Lax', '', $is_secure_conn, true);
-    }
-    session_start();
+    dameos_start_session();
 }
 
 // Auth pages contain session-bound CSRF and MFA fields; never cache those responses.
@@ -1496,7 +1544,7 @@ function clear_jwt_cookie() {
     $opts = [
         'expires' => time() - 3600,
         'path' => '/',
-        'domain' => '',
+        'domain' => dameos_session_cookie_domain(),
         'secure' => (bool)$is_secure_conn,
         'httponly' => true,
         'samesite' => 'Lax'
@@ -2478,7 +2526,7 @@ function login_user_session($user, $exp_duration = 86400, $redirect_url = null) 
     setcookie($jwt_cookie_name, $jwt, [
         'expires' => time() + $exp_duration,
         'path' => '/',
-        'domain' => '',
+        'domain' => dameos_session_cookie_domain(),
         'secure' => $is_secure_conn,
         'httponly' => true,
         'samesite' => 'Lax'
@@ -3465,19 +3513,7 @@ if (PHP_SAPI !== 'cli' && !headers_sent()) {
 }
 
 if (PHP_SAPI !== 'cli' && session_status() === PHP_SESSION_NONE) {
-    ini_set('session.use_strict_mode', '1');
-    ini_set('session.use_only_cookies', '1');
-
-    session_name(env('LMS_SESSION_NAME', 'dameosai_lms_session'));
-    session_set_cookie_params([
-        'lifetime' => 0,
-        'path' => APP_BASE_PATH !== '' ? APP_BASE_PATH . '/' : '/',
-        'domain' => '',
-        'secure' => IS_SECURE_CONN,
-        'httponly' => true,
-        'samesite' => 'Lax',
-    ]);
-    session_start();
+    dameos_start_session();
 }
 
 // =========================================================================
@@ -3706,7 +3742,7 @@ function set_jwt_hex_cookie(string $hexJwt, int $expiresAt): void
     setcookie(LMS_JWT_COOKIE, $hexJwt, [
         'expires' => $expiresAt,
         'path' => '/',
-        'domain' => '',
+        'domain' => dameos_session_cookie_domain(),
         'secure' => IS_SECURE_CONN,
         'httponly' => true,
         'samesite' => 'Lax',
@@ -3721,7 +3757,7 @@ function clear_jwt_cookie(): void
     $opts = [
         'expires' => time() - 3600,
         'path' => '/',
-        'domain' => '',
+        'domain' => dameos_session_cookie_domain(),
         'secure' => IS_SECURE_CONN,
         'httponly' => true,
         'samesite' => 'Lax',
@@ -3747,7 +3783,7 @@ function fetch_users_map(array $userIds): array
         return [];
     }
     $placeholders = implode(',', array_fill(0, count($ids), '?'));
-    $stmt = dai_db()->prepare(
+    $stmt = auth_db()->prepare(
         "SELECT id, name, first_name, last_name, email, phone, role AS site_role, platform, status, profile_image AS avatar, company_name, created_at
          FROM users WHERE id IN ({$placeholders})"
     );
@@ -3786,7 +3822,7 @@ function resolve_lms_role(PDO $lmsPdo, array $userRow): string
 
 function load_user_by_id(PDO $lmsPdo, string $userId): ?array
 {
-    $stmt = dai_db()->prepare(
+    $stmt = auth_db()->prepare(
         'SELECT id, name, first_name, last_name, email, phone,
                 role AS site_role, platform, status, profile_image AS avatar,
                 company_name, created_at
@@ -3824,9 +3860,9 @@ function current_user(): ?array
     $loaded = true;
 
     try {
-        $daiPdo = dai_db();
+        $daiPdo = auth_db();
         $lmsPdo = db();
-        $userId = (string) ($_SESSION['user_id'] ?? '');
+        $userId = (string) ($_SESSION['user_id'] ?? ($_SESSION['auth_user_id'] ?? ''));
 
         if ($userId === '') {
             $cookieToken = $_COOKIE[LMS_JWT_COOKIE]
@@ -3880,7 +3916,7 @@ function is_logged_in(): bool
 
 function login_user(array $user, bool $remember = false): void
 {
-    $daiPdo = dai_db();
+    $daiPdo = auth_db();
     $lmsPdo = db();
     session_regenerate_id(true);
     $uid = (string) $user['id'];
@@ -3923,7 +3959,7 @@ function login_user(array $user, bool $remember = false): void
 function logout_user(): void
 {
     try {
-        $daiPdo = dai_db();
+        $daiPdo = auth_db();
         $sessionToken = (string) ($_SESSION['session_token'] ?? '');
         if ($sessionToken === '') {
             $cookieToken = $_COOKIE[LMS_JWT_COOKIE] ?? $_COOKIE[DAMEOSAI_JWT_COOKIE] ?? $_COOKIE['dameosai_jwt_token'] ?? null;
@@ -4491,16 +4527,7 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
     /* === END LMS HELPERS === */
 } elseif ($activePortal === 'auth') {
     // Auth portal uses auth_db() and all shared modules loaded above.
-    if (session_status() === PHP_SESSION_NONE) {
-        session_set_cookie_params([
-            'lifetime' => 0,
-            'path'     => '/',
-            'secure'   => dameos_is_https(),
-            'httponly' => true,
-            'samesite' => 'Lax',
-        ]);
-        @session_start();
-    }
+    dameos_start_session();
 
     if (!function_exists('dameos_auth_csrf_token')) {
         function dameos_auth_csrf_token(): string
@@ -4619,7 +4646,9 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
 
             @session_regenerate_id(true);
             $_SESSION['auth_user_id']       = $userId;
+            $_SESSION['user_id']            = $userId;
             $_SESSION['auth_user_role']     = (string) ($user['role'] ?? 'user');
+            $_SESSION['user_role']          = (string) ($user['role'] ?? 'user');
             $_SESSION['auth_session_token'] = $sessionToken;
 
             dameos_write_log('auth-login', 'info', 'login_succeeded', 'User session created.', ['user_id' => $userId]);
@@ -4667,9 +4696,9 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
                 $actHash  = hash('sha256', $actToken);
 
                 $conn->prepare(
-                    'INSERT INTO users (id, first_name, last_name, name, username, email, phone_no, password, role, status, activation_token, activation_expires_at)
+                    'INSERT INTO users (id, first_name, last_name, name, username, email, phone, password, role, status, activation_token, activation_expires_at)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 24 HOUR))'
-                )->execute([$userId, $firstName, $lastName, $fullName, $username, $email, $phone, $hash, 'user', 'inactive', $actHash]);
+                )->execute([$userId, $firstName, $lastName, $fullName, $username, $email, $phone !== '' ? $phone : null, $hash, 'user', 'inactive', $actHash]);
 
                 dameos_write_log('auth-signup', 'info', 'signup_succeeded', 'User registered pending activation.', ['user_id' => $userId]);
                 return ['ok' => true, 'code' => 'otp_sent', 'user_id' => $userId, 'activation_token' => $actToken];
@@ -4762,16 +4791,7 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
     }
 } elseif ($activePortal === 'admin') {
     // Admin portal uses admin_db() / dai_db() and all shared modules loaded above.
-    if (session_status() === PHP_SESSION_NONE) {
-        session_set_cookie_params([
-            'lifetime' => 0,
-            'path'     => '/',
-            'secure'   => dameos_is_https(),
-            'httponly' => true,
-            'samesite' => 'Lax',
-        ]);
-        @session_start();
-    }
+    dameos_start_session();
 }
 
 
