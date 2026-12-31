@@ -4115,14 +4115,14 @@ function lms_send_notification_email(string $to, string $subject, string $htmlBo
 }
 
 // =========================================================================
-// DameosAI Admin Learning Portal Sync (reads `learning_programs` / `learning_applications` from `dai_db()`)
+// DameosAI Learning Portal Sync (reads `learning_programs` / `learning_applications` from `lms_db()`, `users` from `auth_db()`)
 // =========================================================================
 function fetch_dai_learning_programs(): array
 {
     try {
-        return dai_db()->query('SELECT * FROM learning_programs ORDER BY created_at DESC')->fetchAll();
+        return lms_db()->query('SELECT * FROM learning_programs ORDER BY created_at DESC')->fetchAll();
     } catch (Throwable $e) {
-        lms_log('system', 'Failed to fetch learning_programs from DameosAI DB', ['error' => $e->getMessage()]);
+        lms_log('system', 'Failed to fetch learning_programs from LMS DB', ['error' => $e->getMessage()]);
         return [];
     }
 }
@@ -4139,19 +4139,19 @@ function fetch_dai_learning_applications(?string $status = null): array
             $params[] = $status;
         }
         $sql .= ' ORDER BY a.created_at DESC';
-        $stmt = dai_db()->prepare($sql);
+        $stmt = lms_db()->prepare($sql);
         $stmt->execute($params);
         return $stmt->fetchAll();
     } catch (Throwable $e) {
-        lms_log('system', 'Failed to fetch learning_applications from DameosAI DB', ['error' => $e->getMessage()]);
+        lms_log('system', 'Failed to fetch learning_applications from LMS DB', ['error' => $e->getMessage()]);
         return [];
     }
 }
 
 function sync_learning_application_to_lms(array $app, bool $sendEmail = false): array
 {
-    $daiPdo = dai_db();
-    $lmsPdo = db();
+    $daiPdo = auth_db();
+    $lmsPdo = lms_db();
 
     $email = strtolower(trim((string) ($app['lms_email'] ?: $app['email'] ?? '')));
     if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
@@ -4774,3 +4774,94 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
     }
 }
 
+
+/* ------------------------------------------------------------
+ * 7. Global RBAC, Post-Login Redirect & Cloudflare Security Headers
+ * ------------------------------------------------------------ */
+if (!function_exists('dameos_rbac_can_access_portal')) {
+    function dameos_rbac_can_access_portal(string $role, string $portal): bool
+    {
+        $r = strtolower(trim($role));
+        $p = strtolower(trim($portal));
+        if ($r === '' || $p === '') {
+            return false;
+        }
+        if ($r === 'admin' || $r === 'super-admin') {
+            return true;
+        }
+        if ($r === 'user') {
+            return $p === 'dameosai';
+        }
+        try {
+            $stmt = auth_db()->prepare('SELECT can_access FROM role_portal_permissions WHERE role_slug = ? AND portal = ? LIMIT 1');
+            $stmt->execute([$r, $p]);
+            return ((int) $stmt->fetchColumn()) === 1;
+        } catch (Throwable $e) {
+            dameos_write_log('rbac', 'warning', 'rbac_lookup_failed', 'Failed reading role_portal_permissions.', [
+                'role'   => $r,
+                'portal' => $p,
+                'error'  => $e->getMessage(),
+            ]);
+            return false;
+        }
+    }
+}
+
+if (!function_exists('dameos_rbac_redirect_url_for_role')) {
+    function dameos_rbac_redirect_url_for_role(string $role): string
+    {
+        $urls = dameos_portal_urls();
+        $r    = strtolower(trim($role));
+
+        if ($r === 'admin' || $r === 'super-admin') {
+            $adminBase = rtrim((string) ($urls['admin'] ?? ''), '/');
+            return $adminBase !== '' ? $adminBase . '/index' : '/';
+        }
+        if ($r === 'user') {
+            $siteBase = rtrim((string) ($urls['site'] ?? ''), '/');
+            return $siteBase !== '' ? $siteBase . '/' : '/';
+        }
+
+        $portalOrder = [
+            'central'  => rtrim((string) ($urls['admin'] ?? ''), '/') . '/central/dashboard',
+            'web'      => rtrim((string) ($urls['admin'] ?? ''), '/') . '/web/dashboard',
+            'policies' => rtrim((string) ($urls['admin'] ?? ''), '/') . '/policies/dashboard',
+            'lms'      => rtrim((string) ($urls['lms'] ?? ''), '/') . '/',
+            'hrms'     => rtrim((string) ($urls['hrms'] ?? ''), '/') . '/',
+            'pms'      => rtrim((string) ($urls['pms'] ?? ''), '/') . '/',
+            'support'  => rtrim((string) ($urls['support'] ?? ''), '/') . '/',
+        ];
+
+        foreach ($portalOrder as $portalKey => $targetUrl) {
+            if (dameos_rbac_can_access_portal($r, $portalKey) && $targetUrl !== '/' && !str_starts_with($targetUrl, '/')) {
+                return $targetUrl;
+            }
+        }
+
+        $siteBase = rtrim((string) ($urls['site'] ?? ''), '/');
+        return $siteBase !== '' ? $siteBase . '/' : '/';
+    }
+}
+
+if (!function_exists('dameos_emit_security_headers')) {
+    /**
+     * Emits Cloudflare-compatible baseline HTTP security headers (safe when headers not yet sent).
+     */
+    function dameos_emit_security_headers(): void
+    {
+        if (PHP_SAPI === 'cli' || headers_sent()) {
+            return;
+        }
+        @header_remove('X-Powered-By');
+        @header_remove('Server');
+        header('X-Content-Type-Options: nosniff');
+        header('X-Frame-Options: SAMEORIGIN');
+        header('Referrer-Policy: strict-origin-when-cross-origin');
+        header('Permissions-Policy: camera=(), microphone=(), geolocation=()');
+        if (dameos_is_https()) {
+            header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
+        }
+    }
+}
+
+dameos_emit_security_headers();
