@@ -1128,13 +1128,9 @@ function safe_http_url(string $url): ?string {
 function private_uploads_root(): string {
     $env_dir = trim((string)($_ENV['PRIVATE_UPLOADS_DIR'] ?? ''));
     if ($env_dir !== '') {
-        return rtrim($env_dir, '/\\');
+        return rtrim($env_dir, '/\');
     }
-    $shared_private = '/home/sites/31a/f/ff536b85a5';
-    if (is_dir($shared_private)) {
-        return $shared_private . '/uploads';
-    }
-    return dirname(__DIR__) . DIRECTORY_SEPARATOR . 'uploads';
+    return '/home/sites/31a/f/ff536b85a5/uploads';
 }
 
 function upload_subdir(string $subdir): string {
