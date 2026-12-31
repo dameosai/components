@@ -100,6 +100,23 @@ if (!function_exists('dai_hrms_url'))     { function dai_hrms_url(string $path =
 if (!function_exists('dai_support_url'))  { function dai_support_url(string $path = ''): string  { return dameos_site_url('SUPPORT_SITE_URL', $path); } }
 if (!function_exists('dai_admin_url'))    { function dai_admin_url(string $path = ''): string    { return dameos_site_url('ADMIN_SITE_URL', $path); } }
 
+if (!function_exists('dameos_error_page_url')) {
+    /** Returns centralized SITE_URL/system/errors/{code} URL. */
+    function dameos_error_page_url(int $code): string
+    {
+        return dameos_site_url('SITE_URL', 'system/errors/' . $code);
+    }
+}
+
+if (!function_exists('dameos_system_page_url')) {
+    /** Returns centralized SITE_URL/system/{page} URL (maintenance | coming-soon). */
+    function dameos_system_page_url(string $page): string
+    {
+        $slug = trim($page, '/');
+        return dameos_site_url('SITE_URL', 'system/' . $slug);
+    }
+}
+
 /* ------------------------------------------------------------
  * 3. Shared DB Accessors (All 7 Databases) & Data Loaders
  * ------------------------------------------------------------ */
