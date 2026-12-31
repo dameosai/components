@@ -312,29 +312,11 @@ if (is_dir($central_log_dir) && is_writable($central_log_dir)) {
 }
 
 function ensure_learning_details_token_columns(PDO $pdo): void {
-    $columns = $pdo->query("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'learning_applications' AND COLUMN_NAME IN ('details_token_hash', 'details_token_expires_at')")->fetchAll(PDO::FETCH_COLUMN);
-    if (!in_array('details_token_hash', $columns, true)) $pdo->exec("ALTER TABLE learning_applications ADD COLUMN details_token_hash CHAR(64) NULL");
-    if (!in_array('details_token_expires_at', $columns, true)) $pdo->exec("ALTER TABLE learning_applications ADD COLUMN details_token_expires_at DATETIME NULL");
+    // Schema managed via SQL files in md/database/ (no runtime DDL).
 }
 
 function ensure_users_platform_role_schema(PDO $pdo): void {
-    static $checked = false;
-    if ($checked) return;
-    $checked = true;
-    try {
-        $cols = $pdo->query("SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME IN ('role', 'platform')")->fetchAll(PDO::FETCH_KEY_PAIR);
-        if (isset($cols['role']) && (!str_contains(strtolower((string)$cols['role']), 'teacher') || !str_contains(strtolower((string)$cols['role']), 'student'))) {
-            $pdo->exec("ALTER TABLE users MODIFY COLUMN role ENUM('admin','user','teacher','student') NOT NULL DEFAULT 'user'");
-        }
-        if (!isset($cols['platform'])) {
-            $pdo->exec("ALTER TABLE users ADD COLUMN platform VARCHAR(30) NOT NULL DEFAULT 'all' AFTER role");
-            $pdo->exec("UPDATE users SET platform = 'all' WHERE role = 'admin'");
-            $pdo->exec("UPDATE users SET platform = 'lms' WHERE role IN ('teacher','student')");
-            $pdo->exec("UPDATE users SET platform = 'dameosai' WHERE role = 'user'");
-        }
-    } catch (Throwable $e) {
-        error_log('Users platform/role schema check failed: ' . $e->getMessage());
-    }
+    // Schema managed via SQL files in md/database/ (no runtime DDL).
 }
 
 function generate_unique_order_no(PDO $pdo, string $prefix = 'orddev', int $length = 6): string {
@@ -622,24 +604,7 @@ function rapid_gateway_config(PDO $pdo): array {
 }
 
 function ensure_rapid_gateway_order_columns(PDO $pdo): void {
-    foreach ([
-        'payment_method' => "VARCHAR(30) DEFAULT 'bank'",
-        'payment_reference' => 'VARCHAR(120) NULL',
-        'gateway_session_id' => 'VARCHAR(120) NULL',
-    ] as $column => $definition) {
-        $stmt = $pdo->prepare("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders' AND COLUMN_NAME = ?");
-        $stmt->execute([$column]);
-        if (!(int)$stmt->fetchColumn()) $pdo->exec("ALTER TABLE orders ADD COLUMN $column $definition");
-    }
-    $pdo->exec("CREATE TABLE IF NOT EXISTS rapid_gateway_webhook_events (
-        event_id VARCHAR(120) PRIMARY KEY,
-        event_type VARCHAR(80) NOT NULL,
-        merchant_transaction_id VARCHAR(120) NULL,
-        gateway_txn_ref VARCHAR(120) NULL,
-        environment VARCHAR(16) NULL,
-        payload_json MEDIUMTEXT NULL,
-        received_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    // Schema managed via SQL files in md/database/ (no runtime DDL).
 }
 
 function client_ip_address(): string {
@@ -648,17 +613,6 @@ function client_ip_address(): string {
 }
 
 function check_rate_limit(PDO $pdo, string $bucket, string $identifier, int $max_attempts, int $window_seconds): array {
-    static $ready = false;
-    if (!$ready) {
-        $pdo->exec("CREATE TABLE IF NOT EXISTS rate_limits (
-            bucket_key CHAR(64) PRIMARY KEY,
-            hits INT UNSIGNED NOT NULL DEFAULT 1,
-            window_started_at INT UNSIGNED NOT NULL,
-            expires_at INT UNSIGNED NOT NULL,
-            INDEX idx_rate_limits_expires (expires_at)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-        $ready = true;
-    }
     $now = time();
     $key = hash('sha256', $bucket . '|' . $identifier);
     $expires = $now + max(1, $window_seconds);
@@ -895,18 +849,7 @@ $jwt_secret = !empty($_ENV['JWT_SECRET']) ? $_ENV['JWT_SECRET'] : hash_hmac('sha
 $jwt_exp = (int)($_ENV['JWT_EXPIRATION'] ?? 86400);
 try {
     $pdo = get_db_connection('dai');
-    ensure_users_platform_role_schema($pdo);
-    $phone_column = $pdo->query("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME = 'phone'")->fetchColumn();
-    if (!(int)$phone_column) { $pdo->exec("ALTER TABLE users ADD COLUMN phone VARCHAR(30) NULL AFTER email"); }
-    $mfa_columns = $pdo->query("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME IN ('two_factor_email', 'two_factor_whatsapp_phone')")->fetchAll(PDO::FETCH_COLUMN);
-    if (!in_array('two_factor_email', $mfa_columns, true)) {
-        $pdo->exec("ALTER TABLE users ADD COLUMN two_factor_email VARCHAR(100) NULL AFTER two_factor_method");
-        $pdo->exec("UPDATE users SET two_factor_email = email WHERE two_factor_method = 'email'");
-    }
-    if (!in_array('two_factor_whatsapp_phone', $mfa_columns, true)) {
-        $pdo->exec("ALTER TABLE users ADD COLUMN two_factor_whatsapp_phone VARCHAR(30) NULL AFTER two_factor_email");
-        $pdo->exec("UPDATE users SET two_factor_whatsapp_phone = phone WHERE two_factor_method = 'whatsapp'");
-    }
+    // Schema managed via SQL files in md/database/ (no runtime ALTER TABLE).
 } catch (PDOException $e) {
     error_log('Database connection error: ' . $e->getMessage());
     if (defined('DAMEOS_APP_ROOT') && is_file(DAMEOS_APP_ROOT . '/system/errors/503.php')) { require DAMEOS_APP_ROOT . '/system/errors/503.php'; } else { http_response_code(503); echo 'Service Temporarily Unavailable'; }
@@ -2151,42 +2094,7 @@ function format_order_amount(float $amount, ?string $currency_code = null): stri
  * Runs at most once per version per session using read-only SHOW COLUMNS checks before ALTER TABLE.
  */
 function ensure_locale_currency_schema(PDO $pdo): void {
-    $schema_version = '2026-12-29-locale-v2';
-    if (isset($_SESSION['_locale_schema_ver']) && $_SESSION['_locale_schema_ver'] === $schema_version) {
-        return;
-    }
-    $migrations = [
-        'services' => [
-            'discount_start_time' => "ALTER TABLE `services` ADD COLUMN `discount_start_time` DATETIME DEFAULT NULL AFTER `discounted_price`",
-            'discount_is_free' => "ALTER TABLE `services` ADD COLUMN `discount_is_free` TINYINT(1) NOT NULL DEFAULT 0 AFTER `discount_end_time`",
-        ],
-        'orders' => [
-            'currency_code' => "ALTER TABLE `orders` ADD COLUMN `currency_code` VARCHAR(10) NOT NULL DEFAULT 'PKR' AFTER `grand_total`",
-            'country_code' => "ALTER TABLE `orders` ADD COLUMN `country_code` VARCHAR(10) NOT NULL DEFAULT 'PK' AFTER `currency_code`",
-            'exchange_rate' => "ALTER TABLE `orders` ADD COLUMN `exchange_rate` DECIMAL(14,6) NOT NULL DEFAULT 1.000000 AFTER `country_code`",
-            'tax_name' => "ALTER TABLE `orders` ADD COLUMN `tax_name` VARCHAR(60) DEFAULT NULL AFTER `exchange_rate`",
-            'tax_rate' => "ALTER TABLE `orders` ADD COLUMN `tax_rate` DECIMAL(5,2) NOT NULL DEFAULT 0.00 AFTER `tax_name`",
-            'tax_amount' => "ALTER TABLE `orders` ADD COLUMN `tax_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00 AFTER `tax_rate`",
-            'subtotal_base' => "ALTER TABLE `orders` ADD COLUMN `subtotal_base` DECIMAL(12,2) DEFAULT NULL AFTER `tax_amount`",
-        ],
-        'users' => [
-            'country_code' => "ALTER TABLE `users` ADD COLUMN `country_code` VARCHAR(10) NOT NULL DEFAULT 'PK'",
-            'currency_code' => "ALTER TABLE `users` ADD COLUMN `currency_code` VARCHAR(10) NOT NULL DEFAULT 'PKR'",
-        ],
-    ];
-    try {
-        foreach ($migrations as $table => $cols) {
-            foreach ($cols as $col => $sql) {
-                $chk = $pdo->query("SHOW COLUMNS FROM `{$table}` LIKE " . $pdo->quote($col));
-                if ($chk && !$chk->fetch(PDO::FETCH_ASSOC)) {
-                    $pdo->exec($sql);
-                }
-            }
-        }
-        $_SESSION['_locale_schema_ver'] = $schema_version;
-    } catch (PDOException $e) {
-        error_log('Locale/currency schema migration skipped: ' . $e->getMessage());
-    }
+    // Schema managed via SQL files in md/database/ (no runtime DDL).
 }
 
 /** Lightweight live active visitor counter (5-minute window, hashed IP+UA, zero DDL). */
@@ -3544,25 +3452,7 @@ function lms_connect_pdo(string $prefix, string $label): PDO
 
 function lms_ensure_dai_users_schema(PDO $pdo): void
 {
-    static $checked = false;
-    if ($checked) {
-        return;
-    }
-    $checked = true;
-    try {
-        $cols = $pdo->query("SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME IN ('role', 'platform')")->fetchAll(PDO::FETCH_KEY_PAIR);
-        if (isset($cols['role']) && (!str_contains(strtolower((string) $cols['role']), 'teacher') || !str_contains(strtolower((string) $cols['role']), 'student'))) {
-            $pdo->exec("ALTER TABLE users MODIFY COLUMN role ENUM('admin','user','teacher','student') NOT NULL DEFAULT 'user'");
-        }
-        if (!isset($cols['platform'])) {
-            $pdo->exec("ALTER TABLE users ADD COLUMN platform VARCHAR(30) NOT NULL DEFAULT 'all' AFTER role");
-            $pdo->exec("UPDATE users SET platform = 'all' WHERE role = 'admin'");
-            $pdo->exec("UPDATE users SET platform = 'lms' WHERE role IN ('teacher','student')");
-            $pdo->exec("UPDATE users SET platform = 'dameosai' WHERE role = 'user'");
-        }
-    } catch (Throwable $e) {
-        lms_log('system', 'DameosAI users role/platform schema check failed', ['error' => $e->getMessage()]);
-    }
+    // Schema managed via SQL files in md/database/ (no runtime DDL).
 }
 
 function dai_db(): PDO
@@ -3597,237 +3487,7 @@ function db(): PDO
 // =========================================================================
 function lms_ensure_schema(PDO $pdo): void
 {
-    static $checked = false;
-    if ($checked) {
-        return;
-    }
-    $checked = true;
-
-    $exists = $pdo->query("SHOW TABLES LIKE 'lms_courses'")->fetchColumn();
-    if ($exists !== false) {
-        try {
-            $hasPlatform = $pdo->query("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'lms_user_roles' AND COLUMN_NAME = 'platform'")->fetchColumn();
-            if (!(int) $hasPlatform) {
-                $pdo->exec("ALTER TABLE lms_user_roles ADD COLUMN platform VARCHAR(30) NOT NULL DEFAULT 'lms' AFTER lms_role");
-                $pdo->exec("UPDATE lms_user_roles SET platform = 'all' WHERE lms_role = 'admin'");
-            }
-        } catch (Throwable $e) {
-            lms_log('system', 'lms_user_roles platform migration check failed', ['error' => $e->getMessage()]);
-        }
-        return;
-    }
-
-    $statements = [
-        "CREATE TABLE IF NOT EXISTS lms_user_roles (
-            user_id VARCHAR(20) NOT NULL PRIMARY KEY,
-            lms_role ENUM('admin','teacher','student') NOT NULL DEFAULT 'student',
-            platform VARCHAR(30) NOT NULL DEFAULT 'lms',
-            bio TEXT NULL,
-            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_categories (
-            id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            name VARCHAR(120) NOT NULL,
-            slug VARCHAR(140) NOT NULL UNIQUE,
-            description TEXT NULL,
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_courses (
-            id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            category_id INT UNSIGNED NULL,
-            teacher_id VARCHAR(20) NOT NULL,
-            title VARCHAR(180) NOT NULL,
-            slug VARCHAR(200) NOT NULL UNIQUE,
-            description TEXT NULL,
-            objectives TEXT NULL,
-            thumbnail VARCHAR(255) NULL,
-            level ENUM('beginner','intermediate','advanced') NOT NULL DEFAULT 'beginner',
-            duration VARCHAR(60) NULL,
-            status ENUM('draft','published','archived') NOT NULL DEFAULT 'draft',
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            INDEX idx_lms_courses_teacher (teacher_id),
-            CONSTRAINT fk_lms_courses_cat FOREIGN KEY (category_id) REFERENCES lms_categories(id) ON DELETE SET NULL
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_course_sections (
-            id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            course_id INT UNSIGNED NOT NULL,
-            title VARCHAR(180) NOT NULL,
-            description TEXT NULL,
-            sort_order INT NOT NULL DEFAULT 0,
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            CONSTRAINT fk_lms_sections_course FOREIGN KEY (course_id) REFERENCES lms_courses(id) ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_lessons (
-            id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            course_id INT UNSIGNED NOT NULL,
-            section_id INT UNSIGNED NOT NULL,
-            title VARCHAR(180) NOT NULL,
-            description TEXT NULL,
-            content_type ENUM('video','document','presentation','text','link') NOT NULL DEFAULT 'text',
-            content_url VARCHAR(500) NULL,
-            file_path VARCHAR(255) NULL,
-            duration VARCHAR(40) NULL,
-            sort_order INT NOT NULL DEFAULT 0,
-            is_preview TINYINT(1) NOT NULL DEFAULT 0,
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            CONSTRAINT fk_lms_lessons_course FOREIGN KEY (course_id) REFERENCES lms_courses(id) ON DELETE CASCADE,
-            CONSTRAINT fk_lms_lessons_section FOREIGN KEY (section_id) REFERENCES lms_course_sections(id) ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_enrollments (
-            id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            course_id INT UNSIGNED NOT NULL,
-            student_id VARCHAR(20) NOT NULL,
-            enrolled_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            completed_at DATETIME NULL,
-            status ENUM('active','completed','dropped') NOT NULL DEFAULT 'active',
-            UNIQUE KEY uq_lms_enrollment (course_id, student_id),
-            INDEX idx_lms_enroll_student (student_id),
-            CONSTRAINT fk_lms_enroll_course FOREIGN KEY (course_id) REFERENCES lms_courses(id) ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_lesson_progress (
-            id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            enrollment_id INT UNSIGNED NOT NULL,
-            lesson_id INT UNSIGNED NOT NULL,
-            student_id VARCHAR(20) NOT NULL,
-            completed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE KEY uq_lms_lesson_progress (student_id, lesson_id),
-            CONSTRAINT fk_lms_prog_enroll FOREIGN KEY (enrollment_id) REFERENCES lms_enrollments(id) ON DELETE CASCADE,
-            CONSTRAINT fk_lms_prog_lesson FOREIGN KEY (lesson_id) REFERENCES lms_lessons(id) ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_assignments (
-            id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            course_id INT UNSIGNED NOT NULL,
-            section_id INT UNSIGNED NULL,
-            lesson_id INT UNSIGNED NULL,
-            teacher_id VARCHAR(20) NOT NULL,
-            title VARCHAR(180) NOT NULL,
-            instructions TEXT NULL,
-            attachment_path VARCHAR(255) NULL,
-            due_date DATETIME NULL,
-            max_marks DECIMAL(6,2) NOT NULL DEFAULT 100.00,
-            status ENUM('draft','published') NOT NULL DEFAULT 'published',
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            INDEX idx_lms_assign_teacher (teacher_id),
-            CONSTRAINT fk_lms_assign_course FOREIGN KEY (course_id) REFERENCES lms_courses(id) ON DELETE CASCADE,
-            CONSTRAINT fk_lms_assign_section FOREIGN KEY (section_id) REFERENCES lms_course_sections(id) ON DELETE SET NULL,
-            CONSTRAINT fk_lms_assign_lesson FOREIGN KEY (lesson_id) REFERENCES lms_lessons(id) ON DELETE SET NULL
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_assignment_submissions (
-            id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            assignment_id INT UNSIGNED NOT NULL,
-            student_id VARCHAR(20) NOT NULL,
-            submission_text TEXT NULL,
-            file_path VARCHAR(255) NULL,
-            submitted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            status ENUM('pending','submitted','under_review','reviewed','late') NOT NULL DEFAULT 'submitted',
-            marks_obtained DECIMAL(6,2) NULL,
-            feedback TEXT NULL,
-            reviewed_by VARCHAR(20) NULL,
-            reviewed_at DATETIME NULL,
-            UNIQUE KEY uq_lms_submission (assignment_id, student_id),
-            INDEX idx_lms_sub_student (student_id),
-            CONSTRAINT fk_lms_sub_assign FOREIGN KEY (assignment_id) REFERENCES lms_assignments(id) ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_quizzes (
-            id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            course_id INT UNSIGNED NOT NULL,
-            section_id INT UNSIGNED NULL,
-            teacher_id VARCHAR(20) NOT NULL,
-            title VARCHAR(180) NOT NULL,
-            instructions TEXT NULL,
-            time_limit_minutes INT UNSIGNED NOT NULL DEFAULT 30,
-            passing_percentage DECIMAL(5,2) NOT NULL DEFAULT 60.00,
-            total_marks DECIMAL(6,2) NOT NULL DEFAULT 0.00,
-            status ENUM('draft','published') NOT NULL DEFAULT 'draft',
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            INDEX idx_lms_quiz_teacher (teacher_id),
-            CONSTRAINT fk_lms_quiz_course FOREIGN KEY (course_id) REFERENCES lms_courses(id) ON DELETE CASCADE,
-            CONSTRAINT fk_lms_quiz_section FOREIGN KEY (section_id) REFERENCES lms_course_sections(id) ON DELETE SET NULL
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_quiz_questions (
-            id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            quiz_id INT UNSIGNED NOT NULL,
-            question_text TEXT NOT NULL,
-            question_type ENUM('mcq','true_false','short_answer') NOT NULL DEFAULT 'mcq',
-            options_json TEXT NULL,
-            correct_answer TEXT NOT NULL,
-            marks DECIMAL(6,2) NOT NULL DEFAULT 1.00,
-            sort_order INT NOT NULL DEFAULT 0,
-            CONSTRAINT fk_lms_q_quiz FOREIGN KEY (quiz_id) REFERENCES lms_quizzes(id) ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_quiz_attempts (
-            id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            quiz_id INT UNSIGNED NOT NULL,
-            student_id VARCHAR(20) NOT NULL,
-            answers_json LONGTEXT NULL,
-            obtained_marks DECIMAL(6,2) NOT NULL DEFAULT 0.00,
-            total_marks DECIMAL(6,2) NOT NULL DEFAULT 0.00,
-            percentage DECIMAL(5,2) NOT NULL DEFAULT 0.00,
-            passed TINYINT(1) NOT NULL DEFAULT 0,
-            started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            submitted_at DATETIME NULL,
-            INDEX idx_lms_att_student (student_id),
-            CONSTRAINT fk_lms_att_quiz FOREIGN KEY (quiz_id) REFERENCES lms_quizzes(id) ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_certificates (
-            id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            certificate_code VARCHAR(64) NOT NULL UNIQUE,
-            student_id VARCHAR(20) NOT NULL,
-            course_id INT UNSIGNED NOT NULL,
-            issued_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            issued_by VARCHAR(20) NULL,
-            UNIQUE KEY uq_lms_cert (student_id, course_id),
-            CONSTRAINT fk_lms_cert_course FOREIGN KEY (course_id) REFERENCES lms_courses(id) ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_notifications (
-            id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            user_id VARCHAR(20) NOT NULL,
-            title VARCHAR(180) NOT NULL,
-            message TEXT NOT NULL,
-            type ENUM('info','success','warning','danger') NOT NULL DEFAULT 'info',
-            link VARCHAR(255) NULL,
-            is_read TINYINT(1) NOT NULL DEFAULT 0,
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            INDEX idx_lms_notif_user (user_id, is_read)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-
-        "CREATE TABLE IF NOT EXISTS lms_settings (
-            setting_key VARCHAR(100) PRIMARY KEY,
-            setting_value TEXT NULL,
-            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-    ];
-
-    foreach ($statements as $sql) {
-        $pdo->exec($sql);
-    }
-
-    $defaults = [
-        'site_name' => APP_NAME,
-        'support_email' => (string) env('SMTP_USER_SUPPORT', ''),
-        'certificate_signature' => 'DameosAI Academic Director',
-        'site_logo_light' => '',
-        'site_logo_dark' => '',
-        'site_favicon' => '',
-    ];
-    $stmt = $pdo->prepare('INSERT IGNORE INTO lms_settings (setting_key, setting_value) VALUES (?, ?)');
-    foreach ($defaults as $k => $v) {
-        $stmt->execute([$k, $v]);
-    }
+    // Schema managed via SQL files in md/database/ (no runtime DDL).
 }
 
 require_once __DIR__ . '/helpers.php';
