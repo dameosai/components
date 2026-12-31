@@ -136,7 +136,7 @@ if (!function_exists('dameos_db_table_map')) {
     function dameos_db_table_map(): array
     {
         return [
-            'auth'    => ['users', 'user_data', 'addresses', 'user_sessions', 'rate_limits', 'social_logins', 'captcha_settings'],
+            'auth'    => ['users', 'user_data', 'addresses', 'user_sessions', 'password_resets', 'rate_limits', 'social_logins', 'captcha_settings', 'roles', 'role_portal_permissions'],
             'admin'   => ['settings', 'rapid_gateway_webhook_events', 'policies', 'companies', 'page_meta', 'social_links', 'team_members', 'technologies', 'password_resets', 'navigation_menus', 'features', 'activity_logs'],
             'dai'     => ['api_keys', 'blog_categories', 'blog_posts', 'blog_tags', 'blog_post_tags', 'services', 'cart', 'coupons', 'custom_services', 'favorites', 'license_verification_logs', 'orders', 'order_items', 'product_keys', 'project_categories', 'project_stacks', 'quote_requests', 'subscribers', 'testimonials'],
             'lms'     => ['learning_programs', 'learning_applications'],
