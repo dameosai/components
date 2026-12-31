@@ -101,12 +101,77 @@ if (!function_exists('dai_support_url'))  { function dai_support_url(string $pat
 if (!function_exists('dai_admin_url'))    { function dai_admin_url(string $path = ''): string    { return dameos_site_url('ADMIN_SITE_URL', $path); } }
 
 /* ------------------------------------------------------------
- * 3. Shared DB Accessors & Data Loaders (Zero Demo Data)
+ * 3. Shared DB Accessors (All 7 Databases) & Data Loaders
  * ------------------------------------------------------------ */
-if (!function_exists('dai_db'))   { function dai_db(): PDO   { return get_db_connection('dai'); } }
-if (!function_exists('auth_db'))  { function auth_db(): PDO  { return get_db_connection('auth'); } }
-if (!function_exists('admin_db')) { function admin_db(): PDO { return get_db_connection('admin'); } }
-if (!function_exists('lms_db'))   { function lms_db(): PDO   { return get_db_connection('lms'); } }
+if (!function_exists('auth_db'))    { function auth_db(): PDO    { return get_db_connection('auth'); } }
+if (!function_exists('admin_db'))   { function admin_db(): PDO   { return get_db_connection('admin'); } }
+if (!function_exists('dai_db'))     { function dai_db(): PDO     { return get_db_connection('dai'); } }
+if (!function_exists('lms_db'))     { function lms_db(): PDO     { return get_db_connection('lms'); } }
+if (!function_exists('hrms_db'))    { function hrms_db(): PDO    { return get_db_connection('hrms'); } }
+if (!function_exists('pms_db'))     { function pms_db(): PDO     { return get_db_connection('pms'); } }
+if (!function_exists('support_db')) { function support_db(): PDO { return get_db_connection('support'); } }
+
+if (!function_exists('dameos_db_table_map')) {
+    /**
+     * Exact database -> tables mapping matching md/database/*.sql.
+     * @return array<string, array<int, string>>
+     */
+    function dameos_db_table_map(): array
+    {
+        return [
+            'auth'    => ['users', 'user_data', 'addresses', 'user_sessions', 'rate_limits', 'social_logins', 'captcha_settings'],
+            'admin'   => ['settings', 'rapid_gateway_webhook_events', 'policies', 'companies', 'page_meta', 'social_links', 'team_members', 'technologies', 'password_resets', 'navigation_menus', 'features', 'activity_logs'],
+            'dai'     => ['api_keys', 'blog_categories', 'blog_posts', 'blog_tags', 'blog_post_tags', 'services', 'cart', 'coupons', 'custom_services', 'favorites', 'license_verification_logs', 'orders', 'order_items', 'product_keys', 'project_categories', 'project_stacks', 'quote_requests', 'subscribers', 'testimonials'],
+            'lms'     => ['learning_programs', 'learning_applications'],
+            'hrms'    => ['user_experience', 'user_education', 'internships', 'internship_positions'],
+            'pms'     => ['pms_projects', 'pms_project_members', 'pms_tasks', 'pms_milestones'],
+            'support' => ['messages', 'support_tickets', 'support_ticket_replies', 'sent_emails'],
+        ];
+    }
+}
+
+if (!function_exists('dameos_db_for_table')) {
+    function dameos_db_for_table(string $table): PDO
+    {
+        $target = strtolower(trim($table));
+        foreach (dameos_db_table_map() as $dbKey => $tables) {
+            if (in_array($target, $tables, true)) {
+                return get_db_connection($dbKey);
+            }
+        }
+        return dai_db();
+    }
+}
+
+if (!function_exists('dameos_load_nav_menus')) {
+    /** @return array<int, array<string, mixed>> */
+    function dameos_load_nav_menus(string $position, ?PDO $pdo = null): array
+    {
+        try {
+            $conn = $pdo ?? admin_db();
+            $stmt = $conn->prepare('SELECT * FROM navigation_menus WHERE position = ? ORDER BY sort_order ASC, id ASC');
+            $stmt->execute([trim($position)]);
+            return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } catch (Throwable $e) {
+            dameos_write_log('config', 'warning', 'nav_menus_load_failed', 'Unable to read navigation_menus from admin DB.', ['position' => $position, 'error' => $e->getMessage()]);
+            return [];
+        }
+    }
+}
+
+if (!function_exists('dameos_load_social_links')) {
+    /** @return array<int, array<string, mixed>> */
+    function dameos_load_social_links(?PDO $pdo = null): array
+    {
+        try {
+            $conn = $pdo ?? admin_db();
+            return $conn->query('SELECT * FROM social_links ORDER BY sort_order ASC, id ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } catch (Throwable $e) {
+            dameos_write_log('config', 'warning', 'social_links_load_failed', 'Unable to read social_links from admin DB.', ['error' => $e->getMessage()]);
+            return [];
+        }
+    }
+}
 
 if (!function_exists('dameos_load_site_settings')) {
     /** @return array<string, string> */

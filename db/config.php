@@ -64,8 +64,9 @@ if (!function_exists('dameos_config_store')) {
         static $store = null;
         if ($store === null) {
             $store = [
-                'portal' => defined('DAMEOS_PORTAL') ? strtolower((string) DAMEOS_PORTAL) : '',
-                'urls'   => dameos_portal_urls(),
+                'portal'    => defined('DAMEOS_PORTAL') ? strtolower((string) DAMEOS_PORTAL) : '',
+                'urls'      => dameos_portal_urls(),
+                'databases' => dameos_db_table_map(),
             ];
         }
         return $store;
