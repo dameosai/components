@@ -1590,7 +1590,7 @@ if ($active_jwt) {
             clear_jwt_cookie();
         } else {
             try {
-                $stmt = auth_db()->prepare("SELECT id, name, email, phone, role, profile_image, first_name, last_name, company_name, failed_attempts, locked_until FROM users WHERE id = ? LIMIT 1");
+                $stmt = auth_db()->prepare("SELECT id, username, name, email, phone, role, profile_image, first_name, last_name, company_name, failed_attempts, locked_until FROM users WHERE id = ? LIMIT 1");
                 $stmt->execute([(string) $decoded['id']]);
                 $db_user = $stmt->fetch(PDO::FETCH_ASSOC);
                 if (is_array($db_user)) {
@@ -1622,7 +1622,7 @@ if (!$current_user && (!empty($_SESSION['user_id']) || !empty($_SESSION['auth_us
             $sess_stmt = $authPdo->prepare("SELECT id FROM user_sessions WHERE (session_token = ? OR session_token = ?) AND user_id = ? LIMIT 1");
             $sess_stmt->execute([$session_token, hash('sha256', $session_token), $sess_uid]);
             if ($sess_stmt->fetchColumn()) {
-                $stmt = $authPdo->prepare("SELECT id, name, email, phone, role, profile_image, first_name, last_name, company_name, failed_attempts, locked_until FROM users WHERE id = ? LIMIT 1");
+                $stmt = $authPdo->prepare("SELECT id, username, name, email, phone, role, profile_image, first_name, last_name, company_name, failed_attempts, locked_until FROM users WHERE id = ? LIMIT 1");
                 $stmt->execute([$sess_uid]);
                 $db_user = $stmt->fetch(PDO::FETCH_ASSOC);
                 if (is_array($db_user)) {
@@ -3884,8 +3884,8 @@ function resolve_lms_role(PDO $lmsPdo, array $userRow): string
 function load_user_by_id(PDO $lmsPdo, string $userId): ?array
 {
     $stmt = auth_db()->prepare(
-        'SELECT id, name, first_name, last_name, email, phone,
-                role AS site_role, platform, status, profile_image AS avatar,
+        'SELECT id, username, name, first_name, last_name, email, phone,
+                role AS site_role, platform, status, profile_image, profile_image AS avatar,
                 company_name, created_at
          FROM users WHERE id = ? LIMIT 1'
     );
@@ -5586,5 +5586,393 @@ if (!function_exists('dameos_sso_current_user')) {
         }
 
         return null;
+    }
+}
+
+
+/* ------------------------------------------------------------
+ * 8. Unified Cross-Portal Avatar, Initials & Synchronized Profile API
+ *    Shared across DameosAI, Admin, LMS, HRMS, PMS, and Support.
+ * ------------------------------------------------------------ */
+if (!function_exists('dameos_avatars_upload_dir')) {
+    function dameos_avatars_upload_dir(): string
+    {
+        $envDir = trim((string) (dameos_env('PRIVATE_UPLOADS_DIR', '') ?? ''));
+        $root   = $envDir !== '' ? rtrim($envDir, '/\\') : (dameos_base_path() . DIRECTORY_SEPARATOR . 'uploads');
+        $dir    = $root . DIRECTORY_SEPARATOR . 'avatars';
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0750, true);
+        }
+        return $dir . DIRECTORY_SEPARATOR;
+    }
+}
+
+if (!function_exists('dameos_user_initials')) {
+    /**
+     * Returns 2-letter uppercase initials strictly from first_name + last_name first letters
+     * (falls back to splitting `name`, then `username`, then 'U').
+     *
+     * @param array<string, mixed> $user
+     */
+    function dameos_user_initials(array $user): string
+    {
+        $first = trim((string) ($user['first_name'] ?? ''));
+        $last  = trim((string) ($user['last_name'] ?? ''));
+
+        $charAt = static function (string $s): string {
+            $s = trim($s);
+            if ($s === '') {
+                return '';
+            }
+            return function_exists('mb_substr')
+                ? mb_strtoupper(mb_substr($s, 0, 1, 'UTF-8'), 'UTF-8')
+                : strtoupper(substr($s, 0, 1));
+        };
+
+        if ($first !== '' && $last !== '') {
+            return $charAt($first) . $charAt($last);
+        }
+
+        $name = trim((string) ($user['name'] ?? ''));
+        if ($name !== '') {
+            $parts = preg_split('/\s+/u', $name, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+            if (count($parts) >= 2) {
+                return $charAt($parts[0]) . $charAt($parts[count($parts) - 1]);
+            }
+            if (count($parts) === 1) {
+                return function_exists('mb_substr')
+                    ? mb_strtoupper(mb_substr($parts[0], 0, 2, 'UTF-8'), 'UTF-8')
+                    : strtoupper(substr($parts[0], 0, 2));
+            }
+        }
+
+        if ($first !== '') {
+            return function_exists('mb_substr')
+                ? mb_strtoupper(mb_substr($first, 0, 2, 'UTF-8'), 'UTF-8')
+                : strtoupper(substr($first, 0, 2));
+        }
+
+        $username = trim((string) ($user['username'] ?? ''));
+        if ($username !== '') {
+            return function_exists('mb_substr')
+                ? mb_strtoupper(mb_substr($username, 0, 2, 'UTF-8'), 'UTF-8')
+                : strtoupper(substr($username, 0, 2));
+        }
+
+        return 'U';
+    }
+}
+
+if (!function_exists('dameos_user_avatar_url')) {
+    /**
+     * Resolves a user's DB `profile_image` (or `avatar`) to a canonical cross-subdomain URL
+     * served via SITE_URL/uploads/avatars/... (or direct HTTPS URL). Returns '' if unset.
+     *
+     * @param array<string, mixed> $user
+     */
+    function dameos_user_avatar_url(array $user): string
+    {
+        $raw = trim((string) ($user['profile_image'] ?? ($user['avatar'] ?? '')));
+        if ($raw === '' || stripos($raw, 'default') !== false) {
+            return '';
+        }
+
+        if (filter_var($raw, FILTER_VALIDATE_URL) !== false) {
+            $scheme = strtolower((string) parse_url($raw, PHP_URL_SCHEME));
+            return $scheme === 'https' ? $raw : '';
+        }
+
+        $clean = ltrim(str_replace('\\', '/', $raw), '/');
+        if ($clean === '' || str_contains($clean, '..')) {
+            return '';
+        }
+
+        // Legacy LMS `profile-images/...` path -> serve from LMS media endpoint
+        if (str_starts_with($clean, 'profile-images/')) {
+            $lmsBase = rtrim(dai_lms_url(), '/');
+            return ($lmsBase !== '' ? $lmsBase : '') . '/?file=' . rawurlencode($clean);
+        }
+
+        if (!str_starts_with($clean, 'uploads/')) {
+            $clean = 'uploads/' . $clean;
+        }
+
+        $encoded = implode('/', array_map('rawurlencode', explode('/', $clean)));
+        $siteBase = rtrim(dai_site_url(), '/');
+        $url = ($siteBase !== '' ? $siteBase . '/' : '/') . $encoded;
+
+        // Append filemtime cache-buster when file exists in shared uploads directory
+        $sub = preg_replace('#^uploads/#i', '', $clean) ?? '';
+        $envDir = trim((string) (dameos_env('PRIVATE_UPLOADS_DIR', '') ?? ''));
+        $uploadRoot = $envDir !== '' ? rtrim($envDir, '/\\') : (dameos_base_path() . DIRECTORY_SEPARATOR . 'uploads');
+        $diskPath = $uploadRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $sub);
+        if (is_file($diskPath)) {
+            $ver = (int) @filemtime($diskPath);
+            if ($ver > 0) {
+                $url .= '?v=' . $ver;
+            }
+        }
+
+        return $url;
+    }
+}
+
+if (!function_exists('dameos_render_avatar')) {
+    /**
+     * Renders a unified circular avatar: DB profile_image when present, otherwise crisp
+     * First+Last initials circle (with automatic `onerror` fallback to initials).
+     *
+     * @param array<string, mixed> $user
+     * @param array{size?: int, font_size?: int, class?: string, alt?: string, id?: string} $opts
+     */
+    function dameos_render_avatar(array $user, array $opts = []): string
+    {
+        $size     = max(20, (int) ($opts['size'] ?? 36));
+        $fontSize = max(10, (int) ($opts['font_size'] ?? (int) round($size * 0.38)));
+        $extraCls = trim((string) ($opts['class'] ?? ''));
+        $alt      = trim((string) ($opts['alt'] ?? ((string) ($user['name'] ?? 'User'))));
+        $imgId    = trim((string) ($opts['id'] ?? ''));
+
+        $initials = dameos_user_initials($user);
+        $url      = dameos_user_avatar_url($user);
+
+        $wrapStyle = sprintf(
+            'width:%dpx;height:%dpx;min-width:%dpx;min-height:%dpx;border-radius:9999px;overflow:hidden;display:inline-flex;align-items:center;justify-content:center;position:relative;flex-shrink:0;background:linear-gradient(135deg,#0066ff,#2563eb);color:#ffffff;font-weight:700;font-size:%dpx;letter-spacing:0.03em;line-height:1;user-select:none;border:2px solid rgba(0,102,255,0.18);',
+            $size,
+            $size,
+            $size,
+            $size,
+            $fontSize
+        );
+        $imgStyle = 'width:100%;height:100%;object-fit:cover;display:block;';
+        $fbStyle  = 'width:100%;height:100%;display:none;align-items:center;justify-content:center;';
+        $clsAttr  = 'dameos-avatar' . ($extraCls !== '' ? ' ' . h($extraCls) : '');
+        $idAttr   = $imgId !== '' ? ' id="' . h($imgId) . '"' : '';
+
+        if ($url !== '') {
+            return '<span class="' . $clsAttr . '" style="' . $wrapStyle . '">'
+                . '<img' . $idAttr . ' src="' . h($url) . '" alt="' . h($alt) . '" style="' . $imgStyle . '" decoding="async" onerror="this.style.display=\'none\';if(this.nextElementSibling){this.nextElementSibling.style.display=\'flex\';}">'
+                . '<span class="dameos-avatar-initials" style="' . $fbStyle . '">' . h($initials) . '</span>'
+                . '</span>';
+        }
+
+        return '<span class="' . $clsAttr . '" style="' . $wrapStyle . '" aria-label="' . h($alt) . '">'
+            . '<span' . $idAttr . ' class="dameos-avatar-initials" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;">' . h($initials) . '</span>'
+            . '</span>';
+    }
+}
+
+if (!function_exists('dameos_profile_load_user')) {
+    /**
+     * Fetches the authoritative synchronized user profile row directly from `auth_db().users`.
+     * @return array<string, mixed>|null
+     */
+    function dameos_profile_load_user(string $userId): ?array
+    {
+        if (trim($userId) === '') {
+            return null;
+        }
+        try {
+            $stmt = auth_db()->prepare(
+                'SELECT id, username, first_name, last_name, name, email, phone, company_name, role, profile_image, country_code, currency_code, status, created_at
+                 FROM users WHERE id = ? LIMIT 1'
+            );
+            $stmt->execute([$userId]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!is_array($row)) {
+                return null;
+            }
+            // Keep LMS `avatar` alias in sync
+            $row['avatar'] = $row['profile_image'] ?? '';
+            return $row;
+        } catch (Throwable $e) {
+            dameos_write_log('profile', 'error', 'profile_load_failed', 'Failed loading user profile.', ['user_id' => $userId, 'error' => $e->getMessage()]);
+            return null;
+        }
+    }
+}
+
+if (!function_exists('dameos_profile_save_avatar')) {
+    /**
+     * Validates and stores an uploaded avatar into shared `/uploads/avatars/` and updates `auth_db().users.profile_image`.
+     * @param array<string, mixed> $file
+     * @return array{ok: bool, error: string, path: string}
+     */
+    function dameos_profile_save_avatar(string $userId, array $file, string $currentImage = ''): array
+    {
+        if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || empty($file['tmp_name'])) {
+            return ['ok' => false, 'error' => 'Please select a valid image file to upload.', 'path' => ''];
+        }
+        if ((int) ($file['size'] ?? 0) > 2 * 1024 * 1024) {
+            return ['ok' => false, 'error' => 'Profile image must be smaller than 2MB.', 'path' => ''];
+        }
+
+        $ext = strtolower(pathinfo((string) ($file['name'] ?? ''), PATHINFO_EXTENSION));
+        $allowedExts = ['jpg', 'jpeg', 'png', 'webp'];
+        $finfo = @finfo_open(FILEINFO_MIME_TYPE);
+        $mime  = $finfo ? (string) @finfo_file($finfo, (string) $file['tmp_name']) : '';
+        if ($finfo) {
+            @finfo_close($finfo);
+        }
+        $mimeToExt = [
+            'image/jpeg' => 'jpg',
+            'image/png'  => 'png',
+            'image/webp' => 'webp',
+        ];
+        if (!in_array($ext, $allowedExts, true) || !isset($mimeToExt[$mime])) {
+            return ['ok' => false, 'error' => 'Only JPG, PNG, and WEBP images are allowed.', 'path' => ''];
+        }
+
+        $uploadDir = dameos_avatars_upload_dir();
+        $safeExt   = $mimeToExt[$mime];
+        $filename  = 'avatar_' . preg_replace('/[^a-zA-Z0-9_-]/', '', $userId) . '_' . bin2hex(random_bytes(6)) . '.' . $safeExt;
+        $destPath  = $uploadDir . $filename;
+
+        if (!@move_uploaded_file((string) $file['tmp_name'], $destPath)) {
+            dameos_write_log('profile', 'error', 'avatar_move_failed', 'Unable to move uploaded avatar file.', ['user_id' => $userId]);
+            return ['ok' => false, 'error' => 'Unable to save the uploaded image. Check uploads/avatars permissions.', 'path' => ''];
+        }
+
+        $dbPath = 'uploads/avatars/' . $filename;
+        try {
+            auth_db()->prepare('UPDATE users SET profile_image = ? WHERE id = ?')->execute([$dbPath, $userId]);
+        } catch (Throwable $e) {
+            @unlink($destPath);
+            dameos_write_log('profile', 'error', 'avatar_db_failed', 'Failed saving avatar path to DB.', ['user_id' => $userId, 'error' => $e->getMessage()]);
+            return ['ok' => false, 'error' => 'Database error while saving profile image.', 'path' => ''];
+        }
+
+        // Remove previous local avatar if present
+        $prev = trim(str_replace('\\', '/', $currentImage));
+        if ($prev !== '' && str_starts_with($prev, 'uploads/avatars/')) {
+            $oldFile = $uploadDir . basename($prev);
+            if ($oldFile !== $destPath && is_file($oldFile)) {
+                @unlink($oldFile);
+            }
+        }
+
+        dameos_write_log('profile', 'info', 'avatar_updated', 'User profile avatar updated.', ['user_id' => $userId, 'path' => $dbPath]);
+        return ['ok' => true, 'error' => '', 'path' => $dbPath];
+    }
+}
+
+if (!function_exists('dameos_profile_update')) {
+    /**
+     * Authoritative cross-portal profile update handler (syncs `auth_db().users` across DameosAI, Admin, and LMS).
+     * Never modifies `role`. Supports simultaneous bio + avatar update OR standalone avatar upload.
+     *
+     * @param array<string, mixed> $post
+     * @param array<string, mixed>|null $avatarFile
+     * @return array{ok: bool, error: string, success: string, user: array<string, mixed>|null}
+     */
+    function dameos_profile_update(string $userId, array $post, ?array $avatarFile = null): array
+    {
+        $existing = dameos_profile_load_user($userId);
+        if ($existing === null) {
+            return ['ok' => false, 'error' => 'Account record not found.', 'success' => '', 'user' => null];
+        }
+
+        // Standalone avatar-only upload
+        $isAvatarOnly = !empty($post['upload_avatar']) && empty($post['update_bio']);
+        if ($isAvatarOnly) {
+            if (!is_array($avatarFile)) {
+                return ['ok' => false, 'error' => 'Please choose an image file first.', 'success' => '', 'user' => $existing];
+            }
+            $up = dameos_profile_save_avatar($userId, $avatarFile, (string) ($existing['profile_image'] ?? ''));
+            if (!$up['ok']) {
+                return ['ok' => false, 'error' => $up['error'], 'success' => '', 'user' => $existing];
+            }
+            $fresh = dameos_profile_load_user($userId) ?? $existing;
+            return ['ok' => true, 'error' => '', 'success' => 'Profile photo updated successfully.', 'user' => $fresh];
+        }
+
+        $firstName   = trim((string) ($post['first_name'] ?? ''));
+        $lastName    = trim((string) ($post['last_name'] ?? ''));
+        $username    = trim((string) ($post['username'] ?? ''));
+        $email       = strtolower(trim((string) ($post['email'] ?? '')));
+        $companyName = trim((string) ($post['company_name'] ?? ''));
+
+        // Build normalized phone from country_code + phone_local OR direct phone field
+        $dial       = trim((string) ($post['country_code'] ?? ''));
+        $localPhone = (string) preg_replace('/\D+/', '', (string) ($post['phone_local'] ?? ''));
+        $rawPhone   = trim((string) ($post['phone'] ?? ''));
+        if ($localPhone !== '') {
+            $dialClean = '+' . ltrim((string) preg_replace('/\D+/', '', $dial !== '' ? $dial : '+92'), '+');
+            $phone = $dialClean . $localPhone;
+        } else {
+            $phone = (string) preg_replace('/[\s().-]+/', '', $rawPhone);
+        }
+        $phoneDigits = (string) preg_replace('/\D+/', '', $phone);
+
+        if ($firstName === '' || $lastName === '') {
+            return ['ok' => false, 'error' => 'First name and last name are required.', 'success' => '', 'user' => $existing];
+        }
+        if ($username === '' || !preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{2,29}$/', $username)) {
+            return ['ok' => false, 'error' => 'Username must be 3-30 characters (letters, numbers, dots, underscores, or hyphens).', 'success' => '', 'user' => $existing];
+        }
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            return ['ok' => false, 'error' => 'Please enter a valid email address.', 'success' => '', 'user' => $existing];
+        }
+        if ($phone !== '' && (strlen($phoneDigits) < 7 || strlen($phoneDigits) > 15)) {
+            return ['ok' => false, 'error' => 'Please enter a valid mobile number with country code.', 'success' => '', 'user' => $existing];
+        }
+
+        try {
+            $conn = auth_db();
+
+            // Check email uniqueness
+            $stEmail = $conn->prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id <> ? LIMIT 1');
+            $stEmail->execute([$email, $userId]);
+            if ($stEmail->fetchColumn() !== false) {
+                return ['ok' => false, 'error' => 'This email address is already in use by another account.', 'success' => '', 'user' => $existing];
+            }
+
+            // Check username uniqueness
+            $stUser = $conn->prepare('SELECT id FROM users WHERE LOWER(username) = ? AND id <> ? LIMIT 1');
+            $stUser->execute([strtolower($username), $userId]);
+            if ($stUser->fetchColumn() !== false) {
+                return ['ok' => false, 'error' => 'This username is already taken. Please choose another one.', 'success' => '', 'user' => $existing];
+            }
+
+            // Check phone uniqueness (when provided)
+            if ($phoneDigits !== '') {
+                $stPhone = $conn->prepare("SELECT id FROM users WHERE REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), '+', ''), ' ', ''), '-', ''), '(', ''), ')', '') = ? AND id <> ? LIMIT 1");
+                $stPhone->execute([$phoneDigits, $userId]);
+                if ($stPhone->fetchColumn() !== false) {
+                    return ['ok' => false, 'error' => 'This mobile number is already linked to another account.', 'success' => '', 'user' => $existing];
+                }
+            }
+
+            // Handle optional avatar included in the same form submit
+            if (is_array($avatarFile) && ($avatarFile['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE) {
+                $up = dameos_profile_save_avatar($userId, $avatarFile, (string) ($existing['profile_image'] ?? ''));
+                if (!$up['ok']) {
+                    return ['ok' => false, 'error' => $up['error'], 'success' => '', 'user' => $existing];
+                }
+            }
+
+            $fullName = trim($firstName . ' ' . $lastName);
+            $conn->prepare(
+                'UPDATE users SET first_name = ?, last_name = ?, name = ?, username = ?, email = ?, phone = ?, company_name = ? WHERE id = ?'
+            )->execute([
+                $firstName,
+                $lastName,
+                $fullName,
+                $username,
+                $email,
+                $phone !== '' ? $phone : null,
+                $companyName !== '' ? $companyName : null,
+                $userId,
+            ]);
+
+            $fresh = dameos_profile_load_user($userId) ?? $existing;
+            $_SESSION['user_name'] = $fullName;
+            dameos_write_log('profile', 'info', 'profile_updated', 'Synchronized user profile updated.', ['user_id' => $userId]);
+
+            return ['ok' => true, 'error' => '', 'success' => 'Profile updated successfully.', 'user' => $fresh];
+        } catch (Throwable $e) {
+            dameos_write_log('profile', 'error', 'profile_update_failed', 'Failed updating user profile.', ['user_id' => $userId, 'error' => $e->getMessage()]);
+            return ['ok' => false, 'error' => 'Failed to update profile details. Please try again.', 'success' => '', 'user' => $existing];
+        }
     }
 }

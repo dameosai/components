@@ -57,7 +57,7 @@ if (!isset($safe_mime_map[$ext])) {
 
 // 2. Enforce access control
 if ($is_private) {
-    $is_admin = !empty($current_user) && strtolower(trim((string)($current_user['role'] ?? ''))) === 'admin';
+    $is_admin = !empty($current_user) && in_array(strtolower(trim((string)($current_user['role'] ?? ''))), ['admin', 'super-admin'], true);
     $allowed = $is_admin;
 
     if (!$allowed && $subdir === 'invoices' && !empty($current_user) && preg_match('/^invoice_([A-Za-z0-9_-]+)\.pdf$/', basename($file), $m)) {

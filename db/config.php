@@ -41,6 +41,7 @@ $centralModules = [
     $compModDir . DIRECTORY_SEPARATOR . 'error-message.php',
     $compModDir . DIRECTORY_SEPARATOR . 'countries.php',
     $compModDir . DIRECTORY_SEPARATOR . 'pagination.php',
+    $compModDir . DIRECTORY_SEPARATOR . 'profile-card.php',
     $compHelperDir . DIRECTORY_SEPARATOR . 'social-oauth.php',
     $compHelperDir . DIRECTORY_SEPARATOR . 'recaptcha-oauth.php',
 ];
