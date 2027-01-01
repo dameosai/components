@@ -57,11 +57,13 @@ if (!function_exists('dameos_wa_otp_config')) {
             'phone_number_id'     => trim((string) (dameos_env('WHATSAPP_PHONE_NUMBER_ID', '') ?? '')),
             'business_account_id' => trim((string) (dameos_env('WHATSAPP_BUSINESS_ACCOUNT_ID', '') ?? '')),
             'template_name'       => trim((string) (dameos_env('WHATSAPP_TEMPLATE_NAME', '') ?? '')),
-            'template_language'   => trim((string) (dameos_env('WHATSAPP_TEMPLATE_LANGUAGE', '') ?? '')),
-            'expiry_minutes'      => (int) (dameos_env('WHATSAPP_OTP_EXPIRY_MINUTES', '') ?? ''),
-            'otp_length'          => (int) (dameos_env('WHATSAPP_OTP_LENGTH', '') ?? ''),
-            'max_attempts'        => (int) (dameos_env('WHATSAPP_OTP_MAX_ATTEMPTS', '') ?? ''),
-            'resend_cooldown'     => (int) (dameos_env('WHATSAPP_OTP_RESEND_COOLDOWN', '') ?? ''),
+            'template_language'   => trim((string) (dameos_env('WHATSAPP_TEMPLATE_LANGUAGE', 'en_US') ?? 'en_US')),
+            'support_contact'     => trim((string) (dameos_env('WHATSAPP_SUPPORT_CONTACT', '') ?? '')),
+            'include_otp_button'  => filter_var(dameos_env('WHATSAPP_TEMPLATE_OTP_BUTTON', 'true') ?? 'true', FILTER_VALIDATE_BOOLEAN),
+            'expiry_minutes'      => max(1, min(60, (int) (dameos_env('WHATSAPP_OTP_EXPIRY_MINUTES', '10') ?? '10'))),
+            'otp_length'          => max(4, min(10, (int) (dameos_env('WHATSAPP_OTP_LENGTH', '6') ?? '6'))),
+            'max_attempts'        => max(1, (int) (dameos_env('WHATSAPP_OTP_MAX_ATTEMPTS', '5') ?? '5')),
+            'resend_cooldown'     => max(15, (int) (dameos_env('WHATSAPP_OTP_RESEND_COOLDOWN', '60') ?? '60')),
         ];
     }
 }
@@ -126,6 +128,32 @@ if (!function_exists('dameos_wa_otp_send')) {
             $cfg['phone_number_id']
         );
 
+        $bodyParams = [
+            ['type' => 'text', 'text' => $otp],
+        ];
+        // Approved password_recovery_code template expects [otp, support_contact, expiry_minutes] + URL button at index 0.
+        if ($cfg['support_contact'] !== '') {
+            $bodyParams[] = ['type' => 'text', 'text' => $cfg['support_contact']];
+            $bodyParams[] = ['type' => 'text', 'text' => (string) $cfg['expiry_minutes']];
+        }
+
+        $components = [
+            [
+                'type'       => 'body',
+                'parameters' => $bodyParams,
+            ],
+        ];
+        if (!empty($cfg['include_otp_button'])) {
+            $components[] = [
+                'type'       => 'button',
+                'sub_type'   => 'url',
+                'index'      => '0',
+                'parameters' => [
+                    ['type' => 'text', 'text' => $otp],
+                ],
+            ];
+        }
+
         $payload = [
             'messaging_product' => 'whatsapp',
             'to'                => $to,
@@ -133,14 +161,7 @@ if (!function_exists('dameos_wa_otp_send')) {
             'template'          => [
                 'name'       => $cfg['template_name'],
                 'language'   => ['code' => $cfg['template_language']],
-                'components' => [
-                    [
-                        'type'       => 'body',
-                        'parameters' => [
-                            ['type' => 'text', 'text' => $otp],
-                        ],
-                    ],
-                ],
+                'components' => $components,
             ],
         ];
 
@@ -172,10 +193,19 @@ if (!function_exists('dameos_wa_otp_send')) {
         $durationMs = (int) round((microtime(true) - $startedAt) * 1000);
 
         if ($response === false || $httpStatus < 200 || $httpStatus >= 300) {
+            $meta      = is_string($response) ? json_decode($response, true) : null;
+            $metaErr   = is_array($meta) && isset($meta['error']) && is_array($meta['error']) ? $meta['error'] : [];
+            $metaMsg   = (string) ($metaErr['error_data']['details'] ?? ($metaErr['message'] ?? ''));
+            $metaMsg   = (string) preg_replace('/\b[0-9]{6,15}\b/', '[REDACTED]', $metaMsg);
+
             dameos_wa_otp_log('error', 'send_failed', 'WhatsApp OTP API request failed.', [
-                'http_status' => $httpStatus,
-                'duration_ms' => $durationMs,
-                'curl_error'  => $curlErr !== '' ? $curlErr : null,
+                'http_status'   => $httpStatus,
+                'duration_ms'   => $durationMs,
+                'curl_error'    => $curlErr !== '' ? $curlErr : null,
+                'meta_code'     => isset($metaErr['code']) ? (int) $metaErr['code'] : null,
+                'meta_type'     => isset($metaErr['type']) ? (string) $metaErr['type'] : null,
+                'meta_details'  => $metaMsg !== '' ? substr($metaMsg, 0, 280) : null,
+                'template'      => $cfg['template_name'],
             ]);
             return false;
         }

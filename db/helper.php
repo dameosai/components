@@ -4547,18 +4547,27 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
         /** @return array<string, mixed>|null */
         function dameos_auth_find_user(string $identifier): ?array
         {
-            $id = trim($identifier);
+            $id    = trim($identifier);
+            $lower = strtolower($id);
             if ($id === '') {
                 return null;
             }
             try {
-                $stmt = auth_db()->prepare('SELECT * FROM users WHERE email = ? OR username = ? OR name = ? LIMIT 1');
-                $stmt->execute([strtolower($id), $id, $id]);
+                $stmt = auth_db()->prepare('SELECT * FROM users WHERE LOWER(email) = ? OR LOWER(username) = ? OR LOWER(name) = ? LIMIT 1');
+                $stmt->execute([$lower, $lower, $lower]);
                 $row = $stmt->fetch(PDO::FETCH_ASSOC);
                 return is_array($row) ? $row : null;
             } catch (Throwable $e) {
-                dameos_write_log('auth-db', 'error', 'find_user_failed', 'Database lookup failed.', ['error' => $e->getMessage()]);
-                return null;
+                // Backward-compatible fallback if live users table lacks `username` column
+                try {
+                    $stmt2 = auth_db()->prepare('SELECT * FROM users WHERE LOWER(email) = ? OR LOWER(name) = ? LIMIT 1');
+                    $stmt2->execute([$lower, $lower]);
+                    $row2 = $stmt2->fetch(PDO::FETCH_ASSOC);
+                    return is_array($row2) ? $row2 : null;
+                } catch (Throwable $e2) {
+                    dameos_write_log('auth-db', 'error', 'find_user_failed', 'Database lookup failed.', ['error' => $e2->getMessage()]);
+                    return null;
+                }
             }
         }
     }
@@ -4577,8 +4586,8 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
             }
 
             $storedHash = (string) ($user['password'] ?? '');
-            $verified   = function_exists('dameos_verify_password')
-                ? dameos_verify_password($password, $storedHash)
+            $verified   = function_exists('dameos_password_verify')
+                ? dameos_password_verify($password, $storedHash)
                 : password_verify($password, $storedHash);
 
             if (!$verified) {
@@ -4594,18 +4603,25 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
 
             $status = strtolower(trim((string) ($user['status'] ?? 'active')));
             if ($status === 'suspended' || $status === 'banned') {
+                dameos_write_log('auth-login', 'warning', 'login_blocked', 'Account is suspended or banned.', ['user_id' => (string) $user['id'], 'status' => $status]);
                 return ['ok' => false, 'code' => 'account_suspended', 'user' => null];
             }
             if ($status === 'inactive' || $status === 'pending') {
+                dameos_write_log('auth-login', 'warning', 'login_blocked', 'Account is inactive or pending activation.', ['user_id' => (string) $user['id'], 'status' => $status]);
                 return ['ok' => false, 'code' => 'account_inactive', 'user' => null];
             }
 
-            // Reset failed attempts & upgrade password hash if needed
+            // Reset failed attempts & transparently upgrade password hash if needed
             try {
-                if (function_exists('dameos_hash_password') && password_needs_rehash($storedHash, PASSWORD_ARGON2ID)) {
-                    $newHash = dameos_hash_password($password);
-                    auth_db()->prepare('UPDATE users SET password = ?, failed_attempts = 0 WHERE id = ?')
-                        ->execute([$newHash, $user['id']]);
+                if (function_exists('dameos_password_upgrade_if_needed')) {
+                    $newHash = dameos_password_upgrade_if_needed($password, $storedHash);
+                    if ($newHash !== null) {
+                        auth_db()->prepare('UPDATE users SET password = ?, failed_attempts = 0 WHERE id = ?')
+                            ->execute([$newHash, $user['id']]);
+                    } else {
+                        auth_db()->prepare('UPDATE users SET failed_attempts = 0 WHERE id = ?')
+                            ->execute([$user['id']]);
+                    }
                 } else {
                     auth_db()->prepare('UPDATE users SET failed_attempts = 0 WHERE id = ?')
                         ->execute([$user['id']]);
@@ -4723,8 +4739,8 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
                 }
 
                 $userId = 'dai' . substr(bin2hex(random_bytes(4)), 0, 6);
-                $hash   = function_exists('dameos_hash_password')
-                    ? dameos_hash_password($password)
+                $hash   = function_exists('dameos_password_hash')
+                    ? dameos_password_hash($password)
                     : password_hash($password, PASSWORD_ARGON2ID);
                 $fullName = trim($firstName . ' ' . $lastName);
                 $actToken = bin2hex(random_bytes(32));
@@ -4782,9 +4798,270 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
         }
     }
 
+    if (!function_exists('dameos_auth_mask_email')) {
+        function dameos_auth_mask_email(string $email): string
+        {
+            $parts = explode('@', trim($email), 2);
+            if (count($parts) !== 2) {
+                return '***';
+            }
+            $local  = $parts[0];
+            $domain = $parts[1];
+            $prefix = strlen($local) > 2 ? substr($local, 0, 2) : substr($local, 0, 1);
+            return $prefix . '***@' . $domain;
+        }
+    }
+
+    if (!function_exists('dameos_auth_mask_phone')) {
+        function dameos_auth_mask_phone(string $phone): string
+        {
+            $digits = (string) preg_replace('/\D+/', '', $phone);
+            if (strlen($digits) <= 4) {
+                return '***';
+            }
+            return '+' . str_repeat('*', max(3, strlen($digits) - 4)) . substr($digits, -4);
+        }
+    }
+
+    if (!function_exists('dameos_auth_send_reset_otp')) {
+        /**
+         * Generates a 6-digit password-reset OTP and delivers it via Email (SMTP) or WhatsApp Cloud API.
+         * Persists hashed challenge in both $_SESSION['auth_reset_otp'] and `password_resets`.
+         *
+         * @return array{ok: bool, code: string, message: string, cooldown: int, masked_target: string}
+         */
+        function dameos_auth_send_reset_otp(string $identifier, string $channel = 'email'): array
+        {
+            $id      = trim($identifier);
+            $chan    = strtolower(trim($channel));
+            $cooldownSec = max(15, (int) (dameos_env('WHATSAPP_OTP_RESEND_COOLDOWN', '60') ?? '60'));
+            $expiryMin   = max(1, min(60, (int) (dameos_env('WHATSAPP_OTP_EXPIRY_MINUTES', '10') ?? '10')));
+
+            if ($id === '' || !in_array($chan, ['email', 'whatsapp'], true)) {
+                return [
+                    'ok'            => false,
+                    'code'          => 'validation_failed',
+                    'message'       => dameos_error_message('validation_failed'),
+                    'cooldown'      => 0,
+                    'masked_target' => '',
+                ];
+            }
+
+            $existing = $_SESSION['auth_reset_otp'] ?? null;
+            if (is_array($existing) && !empty($existing['sent_at'])) {
+                $elapsed = time() - (int) $existing['sent_at'];
+                if ($elapsed < $cooldownSec) {
+                    $wait = $cooldownSec - $elapsed;
+                    dameos_write_log('auth-forgot-password', 'info', 'otp_cooldown', 'OTP resend throttled by cooldown.', ['channel' => $chan, 'wait_seconds' => $wait]);
+                    return [
+                        'ok'            => false,
+                        'code'          => 'otp_cooldown',
+                        'message'       => 'Please wait ' . $wait . ' seconds before requesting another code.',
+                        'cooldown'      => $wait,
+                        'masked_target' => '',
+                    ];
+                }
+            }
+
+            $user = dameos_auth_find_user($id);
+            if ($user === null) {
+                dameos_write_log('auth-forgot-password', 'warning', 'otp_user_not_found', 'No user found for password recovery.', ['channel' => $chan]);
+                return [
+                    'ok'            => false,
+                    'code'          => 'user_not_found',
+                    'message'       => dameos_error_message('user_not_found'),
+                    'cooldown'      => 0,
+                    'masked_target' => '',
+                ];
+            }
+
+            $otp     = str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+            $otpHash = hash('sha256', $otp);
+            $email   = strtolower(trim((string) ($user['email'] ?? '')));
+            $name    = trim((string) ($user['first_name'] ?? ($user['name'] ?? 'there')));
+            $sent    = false;
+            $masked  = '';
+
+            if ($chan === 'email') {
+                if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                    dameos_write_log('auth-forgot-password', 'warning', 'otp_email_missing', 'Account has no valid email address.', ['user_id' => (string) $user['id']]);
+                    return [
+                        'ok'            => false,
+                        'code'          => 'otp_delivery_failed',
+                        'message'       => 'No valid email address is linked to this account.',
+                        'cooldown'      => 0,
+                        'masked_target' => '',
+                    ];
+                }
+
+                $safeName = htmlspecialchars($name !== '' ? $name : 'there', ENT_QUOTES, 'UTF-8');
+                $htmlBody = '<div style="font-family:Inter,Arial,sans-serif;max-width:520px;margin:0 auto;padding:28px;border:1px solid #e2e8f0;border-radius:16px;color:#0f172a;">'
+                    . '<h2 style="margin:0 0 12px;font-size:20px;color:#0f172a;">Password Recovery Code</h2>'
+                    . '<p style="margin:0 0 16px;font-size:14px;line-height:1.6;color:#475569;">Hello ' . $safeName . ', use the 6-digit verification code below to reset your Dameosai account password:</p>'
+                    . '<div style="text-align:center;margin:20px 0;padding:16px;background:#f8fafc;border:1px dashed #cbd5e1;border-radius:12px;font-size:32px;font-weight:800;letter-spacing:8px;color:#0066ff;">' . $otp . '</div>'
+                    . '<p style="margin:0;font-size:13px;line-height:1.6;color:#64748b;">This code expires in ' . $expiryMin . ' minutes. If you did not request a password reset, you can safely ignore this email.</p>'
+                    . '</div>';
+                $textBody = "Hello {$name},\n\nYour Dameosai password recovery code is: {$otp}\n\nThis code expires in {$expiryMin} minutes. If you did not request this, please ignore this email.";
+
+                $sent   = function_exists('dameos_send_mail') && dameos_send_mail($email, 'Your Dameosai Password Reset Code', $htmlBody, $textBody, 'no_reply', 'Dameosai Security');
+                $masked = dameos_auth_mask_email($email);
+            } else {
+                $phoneCandidates = [
+                    trim((string) ($user['two_factor_whatsapp_phone'] ?? '')),
+                    trim((string) ($user['phone'] ?? '')),
+                    trim((string) ($user['phone_no'] ?? '')),
+                ];
+                $phone = '';
+                foreach ($phoneCandidates as $cand) {
+                    if (strlen((string) preg_replace('/\D+/', '', $cand)) >= 8) {
+                        $phone = $cand;
+                        break;
+                    }
+                }
+                if ($phone === '') {
+                    dameos_write_log('auth-forgot-password', 'warning', 'otp_phone_missing', 'Account has no WhatsApp or phone number.', ['user_id' => (string) $user['id']]);
+                    return [
+                        'ok'            => false,
+                        'code'          => 'otp_phone_missing',
+                        'message'       => dameos_error_message('otp_phone_missing'),
+                        'cooldown'      => 0,
+                        'masked_target' => '',
+                    ];
+                }
+
+                $sent   = function_exists('dameos_wa_otp_send') && dameos_wa_otp_send($phone, $otp);
+                $masked = dameos_auth_mask_phone($phone);
+            }
+
+            if (!$sent) {
+                dameos_write_log('auth-forgot-password', 'error', 'otp_send_failed', 'Failed delivering password reset OTP.', [
+                    'user_id' => (string) $user['id'],
+                    'channel' => $chan,
+                ]);
+                return [
+                    'ok'            => false,
+                    'code'          => 'otp_delivery_failed',
+                    'message'       => dameos_error_message('otp_delivery_failed'),
+                    'cooldown'      => 0,
+                    'masked_target' => '',
+                ];
+            }
+
+            $expiresTs = time() + ($expiryMin * 60);
+            $_SESSION['auth_reset_otp'] = [
+                'user_id'    => (string) $user['id'],
+                'email'      => $email,
+                'identifier' => strtolower($id),
+                'channel'    => $chan,
+                'otp_hash'   => $otpHash,
+                'sent_at'    => time(),
+                'expires_at' => $expiresTs,
+                'attempts'   => 0,
+                'verified'   => false,
+            ];
+
+            // Persist OTP hash in `password_resets` as DB-backed resilience fallback
+            if ($email !== '') {
+                try {
+                    $conn = auth_db();
+                    $conn->prepare('DELETE FROM password_resets WHERE email = ?')->execute([$email]);
+                    $conn->prepare('INSERT INTO password_resets (email, token, expires_at) VALUES (?, ?, ?)')
+                        ->execute([$email, $otpHash, date('Y-m-d H:i:s', $expiresTs)]);
+                } catch (Throwable $e) {
+                    // Session challenge remains authoritative even if DB insert fails.
+                }
+            }
+
+            dameos_write_log('auth-forgot-password', 'info', 'otp_sent', 'Password reset OTP delivered.', [
+                'user_id' => (string) $user['id'],
+                'channel' => $chan,
+            ]);
+
+            $msgKey = $chan === 'whatsapp' ? 'otp_whatsapp_sent' : 'otp_email_sent';
+            return [
+                'ok'            => true,
+                'code'          => $msgKey,
+                'message'       => dameos_error_message($msgKey) . ($masked !== '' ? ' (' . $masked . ')' : ''),
+                'cooldown'      => $cooldownSec,
+                'masked_target' => $masked,
+            ];
+        }
+    }
+
+    if (!function_exists('dameos_auth_verify_reset_otp')) {
+        /**
+         * Verifies a 6-digit password reset OTP against session challenge or `password_resets` table.
+         *
+         * @return array{ok: bool, code: string, message: string}
+         */
+        function dameos_auth_verify_reset_otp(string $identifier, string $otp): array
+        {
+            $id        = trim($identifier);
+            $cleanOtp  = (string) preg_replace('/\D+/', '', trim($otp));
+            $maxTries  = max(1, (int) (dameos_env('WHATSAPP_OTP_MAX_ATTEMPTS', '5') ?? '5'));
+
+            if ($id === '' || strlen($cleanOtp) !== 6) {
+                return ['ok' => false, 'code' => 'otp_invalid', 'message' => dameos_error_message('otp_invalid')];
+            }
+
+            $submittedHash = hash('sha256', $cleanOtp);
+            $stored        = $_SESSION['auth_reset_otp'] ?? null;
+
+            if (is_array($stored) && !empty($stored['otp_hash'])) {
+                if ((int) ($stored['attempts'] ?? 0) >= $maxTries) {
+                    unset($_SESSION['auth_reset_otp']);
+                    dameos_write_log('auth-forgot-password', 'warning', 'otp_max_attempts', 'Exceeded max OTP verification attempts.');
+                    return ['ok' => false, 'code' => 'rate_limited', 'message' => 'Too many invalid attempts. Please request a new code.'];
+                }
+                if (time() > (int) ($stored['expires_at'] ?? 0)) {
+                    unset($_SESSION['auth_reset_otp']);
+                    dameos_write_log('auth-forgot-password', 'warning', 'otp_expired', 'Password reset OTP expired.');
+                    return ['ok' => false, 'code' => 'otp_invalid', 'message' => dameos_error_message('otp_invalid')];
+                }
+                if (hash_equals((string) $stored['otp_hash'], $submittedHash)) {
+                    $_SESSION['auth_reset_otp']['verified'] = true;
+                    dameos_write_log('auth-forgot-password', 'info', 'otp_verified', 'Password reset OTP verified.', ['user_id' => (string) ($stored['user_id'] ?? '')]);
+                    return ['ok' => true, 'code' => 'otp_verified', 'message' => dameos_error_message('otp_verified')];
+                }
+
+                $_SESSION['auth_reset_otp']['attempts'] = (int) ($stored['attempts'] ?? 0) + 1;
+                dameos_write_log('auth-forgot-password', 'warning', 'otp_mismatch', 'Submitted password reset OTP did not match.');
+                return ['ok' => false, 'code' => 'otp_invalid', 'message' => dameos_error_message('otp_invalid')];
+            }
+
+            // DB fallback via `password_resets`
+            $user = dameos_auth_find_user($id);
+            if ($user !== null && !empty($user['email'])) {
+                try {
+                    $stmt = auth_db()->prepare('SELECT id, token, expires_at FROM password_resets WHERE email = ? ORDER BY id DESC LIMIT 1');
+                    $stmt->execute([strtolower((string) $user['email'])]);
+                    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+                    if (is_array($row) && strtotime((string) $row['expires_at']) >= time() && hash_equals((string) $row['token'], $submittedHash)) {
+                        $_SESSION['auth_reset_otp'] = [
+                            'user_id'    => (string) $user['id'],
+                            'email'      => strtolower((string) $user['email']),
+                            'identifier' => strtolower($id),
+                            'otp_hash'   => $submittedHash,
+                            'expires_at' => strtotime((string) $row['expires_at']),
+                            'attempts'   => 0,
+                            'verified'   => true,
+                        ];
+                        dameos_write_log('auth-forgot-password', 'info', 'otp_verified', 'Password reset OTP verified via DB fallback.', ['user_id' => (string) $user['id']]);
+                        return ['ok' => true, 'code' => 'otp_verified', 'message' => dameos_error_message('otp_verified')];
+                    }
+                } catch (Throwable $e) {
+                    // Fall through to invalid
+                }
+            }
+
+            dameos_write_log('auth-forgot-password', 'warning', 'otp_invalid', 'Invalid or expired password reset OTP.');
+            return ['ok' => false, 'code' => 'otp_invalid', 'message' => dameos_error_message('otp_invalid')];
+        }
+    }
+
     if (!function_exists('dameos_auth_reset_password')) {
         /**
-         * Verifies OTP from session challenge, updates Argon2id password, and revokes sessions.
+         * Verifies OTP from session challenge or `password_resets`, updates Argon2id password, and revokes sessions.
          * @return array{ok: bool, code: string}
          */
         function dameos_auth_reset_password(string $identifier, string $otp, string $newPassword, string $confirmPassword): array
@@ -4793,28 +5070,41 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
                 return ['ok' => false, 'code' => $newPassword !== $confirmPassword ? 'password_mismatch' : 'validation_failed'];
             }
 
-            $stored = $_SESSION['auth_reset_otp'] ?? null;
-            if (
-                !is_array($stored)
-                || time() > (int) ($stored['expires_at'] ?? 0)
-                || !hash_equals((string) ($stored['otp_hash'] ?? ''), hash('sha256', trim($otp)))
-            ) {
-                dameos_write_log('auth-forgot-password', 'warning', 'otp_invalid', 'Invalid or expired password reset OTP.');
-                return ['ok' => false, 'code' => 'otp_invalid'];
+            $verify = dameos_auth_verify_reset_otp($identifier, $otp);
+            if (!$verify['ok']) {
+                return ['ok' => false, 'code' => $verify['code']];
             }
 
-            $user = dameos_auth_find_user($identifier);
+            $storedUserId = (string) ($_SESSION['auth_reset_otp']['user_id'] ?? '');
+            $user         = dameos_auth_find_user($identifier);
+            if ($user === null && $storedUserId !== '') {
+                try {
+                    $st = auth_db()->prepare('SELECT * FROM users WHERE id = ? LIMIT 1');
+                    $st->execute([$storedUserId]);
+                    $r = $st->fetch(PDO::FETCH_ASSOC);
+                    $user = is_array($r) ? $r : null;
+                } catch (Throwable $e) {
+                    $user = null;
+                }
+            }
             if ($user === null) {
-                return ['ok' => false, 'code' => 'invalid_credentials'];
+                return ['ok' => false, 'code' => 'user_not_found'];
             }
 
             try {
                 $conn = auth_db();
-                $hash = function_exists('dameos_hash_password')
-                    ? dameos_hash_password($newPassword)
+                $hash = function_exists('dameos_password_hash')
+                    ? dameos_password_hash($newPassword)
                     : password_hash($newPassword, PASSWORD_ARGON2ID);
                 $conn->prepare('UPDATE users SET password = ?, failed_attempts = 0 WHERE id = ?')->execute([$hash, $user['id']]);
                 $conn->prepare('DELETE FROM user_sessions WHERE user_id = ?')->execute([$user['id']]);
+                if (!empty($user['email'])) {
+                    try {
+                        $conn->prepare('DELETE FROM password_resets WHERE email = ?')->execute([strtolower((string) $user['email'])]);
+                    } catch (Throwable $e) {
+                        // Best-effort cleanup
+                    }
+                }
                 unset($_SESSION['auth_reset_otp']);
                 dameos_write_log('auth-forgot-password', 'info', 'password_updated', 'Password reset completed.', ['user_id' => (string) $user['id']]);
                 return ['ok' => true, 'code' => 'password_updated'];
@@ -4953,10 +5243,14 @@ if (!function_exists('dameos_sso_current_user')) {
                             $_SESSION['user_id']            = $uid;
                             $_SESSION['auth_session_token'] = $tok;
                             $_SESSION['user_session_token'] = $tok;
+                        } else {
+                            dameos_write_log('sso', 'warning', 'sso_session_missing', 'JWT decoded but no matching user_sessions row found.', ['user_id' => (string) $decoded['id']]);
                         }
                     } catch (Throwable $e) {
-                        // Fall through unauthenticated
+                        dameos_write_log('sso', 'error', 'sso_session_query_failed', 'Failed verifying JWT session in auth_db.', ['error' => $e->getMessage()]);
                     }
+                } else {
+                    dameos_write_log('sso', 'warning', 'sso_jwt_invalid', 'SSO JWT cookie present but failed decode or missing claims.');
                 }
             }
         }
@@ -4969,7 +5263,8 @@ if (!function_exists('dameos_sso_current_user')) {
             $stmt = auth_db()->prepare('SELECT * FROM users WHERE id = ? LIMIT 1');
             $stmt->execute([$uid]);
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
-            if (is_array($row) && strtolower((string) ($row['status'] ?? 'active')) === 'active') {
+            $st  = is_array($row) ? strtolower(trim((string) ($row['status'] ?? 'active'))) : '';
+            if (is_array($row) && ($st === '' || $st === 'active')) {
                 $_SESSION['auth_user_role'] = (string) ($row['role'] ?? 'user');
                 $_SESSION['user_role']      = (string) ($row['role'] ?? 'user');
                 $cached = $row;
