@@ -4778,35 +4778,166 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
         }
     }
 
+    if (!function_exists('dameos_auth_check_availability')) {
+        /**
+         * Live DB availability check for signup fields (username, email, phone).
+         * @return array{ok: bool, valid: bool, available: bool, message: string}
+         */
+        function dameos_auth_check_availability(string $field, string $value): array
+        {
+            $f = strtolower(trim($field));
+            $v = trim($value);
+
+            if ($f === 'username') {
+                if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{2,29}$/', $v)) {
+                    return [
+                        'ok'        => true,
+                        'valid'     => false,
+                        'available' => false,
+                        'message'   => 'Username must be 3-30 characters (letters, numbers, dots, underscores, or hyphens).',
+                    ];
+                }
+                try {
+                    $stmt = auth_db()->prepare('SELECT id FROM users WHERE LOWER(username) = ? LIMIT 1');
+                    $stmt->execute([strtolower($v)]);
+                    $taken = $stmt->fetchColumn() !== false;
+                    return [
+                        'ok'        => true,
+                        'valid'     => true,
+                        'available' => !$taken,
+                        'message'   => $taken ? 'This username is already taken.' : 'Username is available.',
+                    ];
+                } catch (Throwable $e) {
+                    dameos_write_log('auth-signup', 'error', 'availability_check_failed', 'Username lookup failed.', ['error' => $e->getMessage()]);
+                    return ['ok' => false, 'valid' => true, 'available' => false, 'message' => 'Unable to verify username right now.'];
+                }
+            }
+
+            if ($f === 'email') {
+                $email = strtolower($v);
+                if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                    return [
+                        'ok'        => true,
+                        'valid'     => false,
+                        'available' => false,
+                        'message'   => 'Please enter a valid email address.',
+                    ];
+                }
+                try {
+                    $stmt = auth_db()->prepare('SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1');
+                    $stmt->execute([$email]);
+                    $taken = $stmt->fetchColumn() !== false;
+                    return [
+                        'ok'        => true,
+                        'valid'     => true,
+                        'available' => !$taken,
+                        'message'   => $taken ? 'This email is already registered.' : 'Email is available.',
+                    ];
+                } catch (Throwable $e) {
+                    dameos_write_log('auth-signup', 'error', 'availability_check_failed', 'Email lookup failed.', ['error' => $e->getMessage()]);
+                    return ['ok' => false, 'valid' => true, 'available' => false, 'message' => 'Unable to verify email right now.'];
+                }
+            }
+
+            if ($f === 'phone') {
+                $digits = (string) preg_replace('/\D+/', '', $v);
+                if (strlen($digits) < 7 || strlen($digits) > 15) {
+                    return [
+                        'ok'        => true,
+                        'valid'     => false,
+                        'available' => false,
+                        'message'   => 'Please enter a valid phone number.',
+                    ];
+                }
+                try {
+                    $stmt = auth_db()->prepare("SELECT id FROM users WHERE REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), '+', ''), ' ', ''), '-', ''), '(', ''), ')', '') = ? LIMIT 1");
+                    $stmt->execute([$digits]);
+                    $taken = $stmt->fetchColumn() !== false;
+                    return [
+                        'ok'        => true,
+                        'valid'     => true,
+                        'available' => !$taken,
+                        'message'   => $taken ? 'This phone number is already registered.' : 'Phone number is available.',
+                    ];
+                } catch (Throwable $e) {
+                    dameos_write_log('auth-signup', 'error', 'availability_check_failed', 'Phone lookup failed.', ['error' => $e->getMessage()]);
+                    return ['ok' => false, 'valid' => true, 'available' => false, 'message' => 'Unable to verify phone number right now.'];
+                }
+            }
+
+            return ['ok' => false, 'valid' => false, 'available' => false, 'message' => 'Unsupported field.'];
+        }
+    }
+
     if (!function_exists('dameos_auth_register_user')) {
         /**
-         * Registers a new inactive user account pending activation.
+         * Registers a new inactive user account pending activation and dispatches the activation email.
          * @param array<string, string> $data
-         * @return array{ok: bool, code: string, user_id: string, activation_token: string}
+         * @return array{ok: bool, code: string, user_id: string, activation_token: string, email_sent: bool, masked_email: string}
          */
         function dameos_auth_register_user(array $data): array
         {
-            $firstName = trim((string) ($data['first_name'] ?? ''));
-            $lastName  = trim((string) ($data['last_name'] ?? ''));
-            $username  = trim((string) ($data['username'] ?? ''));
-            $email     = strtolower(trim((string) ($data['email'] ?? '')));
-            $phone     = (string) preg_replace('/[\s().-]+/', '', trim((string) ($data['phone'] ?? '')));
+            $firstName   = trim((string) ($data['first_name'] ?? ''));
+            $lastName    = trim((string) ($data['last_name'] ?? ''));
+            $username    = trim((string) ($data['username'] ?? ''));
+            $email       = strtolower(trim((string) ($data['email'] ?? '')));
+            $phone       = (string) preg_replace('/[\s().-]+/', '', trim((string) ($data['phone'] ?? '')));
+            $phoneDigits = (string) preg_replace('/\D+/', '', $phone);
+            $countryIso  = strtoupper(trim((string) ($data['country_iso'] ?? 'PK')));
+            if (!preg_match('/^[A-Z]{2}$/', $countryIso)) {
+                $countryIso = 'PK';
+            }
             $password  = (string) ($data['password'] ?? '');
             $confirm   = (string) ($data['confirm_password'] ?? '');
 
-            if ($firstName === '' || $lastName === '' || $username === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
-                return ['ok' => false, 'code' => 'validation_failed', 'user_id' => '', 'activation_token' => ''];
+            $emptyFail = static fn(string $code): array => [
+                'ok'               => false,
+                'code'             => $code,
+                'user_id'          => '',
+                'activation_token' => '',
+                'email_sent'       => false,
+                'masked_email'     => '',
+            ];
+
+            if (
+                $firstName === ''
+                || $lastName === ''
+                || !preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{2,29}$/', $username)
+                || !filter_var($email, FILTER_VALIDATE_EMAIL)
+            ) {
+                dameos_write_log('auth-signup', 'warning', 'signup_rejected', 'Validation failed on name, username, or email.');
+                return $emptyFail('validation_failed');
             }
             if (strlen($password) < 8 || $password !== $confirm) {
-                return ['ok' => false, 'code' => $password !== $confirm ? 'password_mismatch' : 'validation_failed', 'user_id' => '', 'activation_token' => ''];
+                $code = $password !== $confirm ? 'password_mismatch' : 'validation_failed';
+                dameos_write_log('auth-signup', 'warning', 'signup_rejected', 'Password validation failed.', ['reason' => $code]);
+                return $emptyFail($code);
             }
 
             try {
                 $conn = auth_db();
-                $dup  = $conn->prepare('SELECT id FROM users WHERE email = ? OR username = ? LIMIT 1');
-                $dup->execute([$email, $username]);
-                if ($dup->fetchColumn() !== false) {
-                    return ['ok' => false, 'code' => 'validation_failed', 'user_id' => '', 'activation_token' => ''];
+
+                $dupEmail = $conn->prepare('SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1');
+                $dupEmail->execute([$email]);
+                if ($dupEmail->fetchColumn() !== false) {
+                    dameos_write_log('auth-signup', 'warning', 'signup_rejected', 'Duplicate email address.', ['reason' => 'email_taken']);
+                    return $emptyFail('email_taken');
+                }
+
+                $dupUser = $conn->prepare('SELECT id FROM users WHERE LOWER(username) = ? LIMIT 1');
+                $dupUser->execute([strtolower($username)]);
+                if ($dupUser->fetchColumn() !== false) {
+                    dameos_write_log('auth-signup', 'warning', 'signup_rejected', 'Duplicate username.', ['reason' => 'username_taken']);
+                    return $emptyFail('username_taken');
+                }
+
+                if ($phoneDigits !== '' && strlen($phoneDigits) >= 7) {
+                    $dupPhone = $conn->prepare("SELECT id FROM users WHERE REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), '+', ''), ' ', ''), '-', ''), '(', ''), ')', '') = ? LIMIT 1");
+                    $dupPhone->execute([$phoneDigits]);
+                    if ($dupPhone->fetchColumn() !== false) {
+                        dameos_write_log('auth-signup', 'warning', 'signup_rejected', 'Duplicate phone number.', ['reason' => 'phone_taken']);
+                        return $emptyFail('phone_taken');
+                    }
                 }
 
                 $userId = 'dai' . substr(bin2hex(random_bytes(4)), 0, 6);
@@ -4817,22 +4948,38 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
                 $actToken = bin2hex(random_bytes(32));
                 $actHash  = hash('sha256', $actToken);
 
+                $currencyCode = 'PKR';
+                if (function_exists('dameos_country_currency')) {
+                    $cur = dameos_country_currency($countryIso);
+                    if (!empty($cur['code'])) {
+                        $currencyCode = strtoupper((string) $cur['code']);
+                    }
+                }
+
                 $conn->prepare(
-                    'INSERT INTO users (id, first_name, last_name, name, username, email, phone, password, role, status, activation_token, activation_expires_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 24 HOUR))'
-                )->execute([$userId, $firstName, $lastName, $fullName, $username, $email, $phone !== '' ? $phone : null, $hash, 'user', 'inactive', $actHash]);
+                    'INSERT INTO users (id, first_name, last_name, name, username, email, phone, password, role, status, country_code, currency_code, activation_token, activation_expires_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 24 HOUR))'
+                )->execute([$userId, $firstName, $lastName, $fullName, $username, $email, $phone !== '' ? $phone : null, $hash, 'user', 'inactive', $countryIso, $currencyCode, $actHash]);
 
                 $mailSent = function_exists('dameos_auth_send_activation_email')
                     && dameos_auth_send_activation_email($userId, $email, $fullName, $actToken);
+                $maskedEmail = function_exists('dameos_auth_mask_email') ? dameos_auth_mask_email($email) : '';
 
                 dameos_write_log('auth-signup', 'info', 'signup_succeeded', 'User registered pending activation.', [
                     'user_id'               => $userId,
                     'activation_email_sent' => $mailSent,
                 ]);
-                return ['ok' => true, 'code' => 'activation_email_sent', 'user_id' => $userId, 'activation_token' => $actToken];
+                return [
+                    'ok'               => true,
+                    'code'             => $mailSent ? 'activation_email_sent' : 'activation_email_failed',
+                    'user_id'          => $userId,
+                    'activation_token' => $actToken,
+                    'email_sent'       => $mailSent,
+                    'masked_email'     => $maskedEmail,
+                ];
             } catch (Throwable $e) {
                 dameos_write_log('auth-signup', 'error', 'signup_failed', 'Database error during registration.', ['error' => $e->getMessage()]);
-                return ['ok' => false, 'code' => 'generic_error', 'user_id' => '', 'activation_token' => ''];
+                return $emptyFail('generic_error');
             }
         }
     }
