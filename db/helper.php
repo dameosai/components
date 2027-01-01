@@ -1649,9 +1649,18 @@ function is_logged_in(): bool {
 // Helper: Enforce login requirement
 function require_login() {
     global $current_user;
+    if (!$current_user && function_exists('dameos_sso_current_user')) {
+        $current_user = dameos_sso_current_user();
+    }
     if (!$current_user) {
-        $base = app_base_url();
-        header("Location: " . $base . "auth/login");
+        $scheme   = (function_exists('dameos_is_https') && dameos_is_https()) ? 'https' : 'http';
+        $host     = (string) ($_SERVER['HTTP_HOST'] ?? '');
+        $reqUri   = (string) ($_SERVER['REQUEST_URI'] ?? '/');
+        $currUrl  = $host !== '' ? ($scheme . '://' . $host . $reqUri) : '';
+        $loginUrl = function_exists('dai_auth_url')
+            ? dai_auth_url('login' . ($currUrl !== '' ? '?redirect=' . rawurlencode($currUrl) : ''))
+            : (app_base_url() . 'auth/login');
+        header('Location: ' . $loginUrl, true, 302);
         exit;
     }
 }
@@ -1720,9 +1729,9 @@ function require_admin() {
         exit('403 Forbidden');
     }
 
-    // Inactivity check: 30 minutes = 1800 seconds (enforced against both PHP session and DB last_active)
+    // Inactivity check: 30 minutes = 1800 seconds (uses MySQL TIMESTAMPDIFF to avoid UTC vs PKT timezone skew)
     $now = time();
-    $admin_timed_out = (isset($_SESSION['admin_last_activity']) && ($now - $_SESSION['admin_last_activity'] > 1800));
+    $admin_timed_out = (isset($_SESSION['admin_last_activity']) && ($now - (int) $_SESSION['admin_last_activity'] > 1800));
     $timeout_jwt = $_COOKIE[$jwt_cookie_name] ?? $_COOKIE['dameosai_jwt_token'] ?? null;
     $active_token = (string)($_SESSION['user_session_token'] ?? ($_SESSION['auth_session_token'] ?? ''));
     if ($active_token === '' && $timeout_jwt) {
@@ -1733,10 +1742,10 @@ function require_admin() {
     }
     if (!$admin_timed_out && $active_token !== '' && !isset($_SESSION['admin_last_activity'])) {
         try {
-            $la_stmt = auth_db()->prepare("SELECT last_active FROM user_sessions WHERE session_token = ? OR session_token = ? LIMIT 1");
+            $la_stmt = auth_db()->prepare("SELECT TIMESTAMPDIFF(SECOND, last_active, NOW()) AS idle_seconds FROM user_sessions WHERE session_token = ? OR session_token = ? LIMIT 1");
             $la_stmt->execute([$active_token, hash('sha256', $active_token)]);
-            $last_active = $la_stmt->fetchColumn();
-            if ($last_active !== false && $last_active !== null && ($now - strtotime((string)$last_active) > 1800)) {
+            $idle_seconds = $la_stmt->fetchColumn();
+            if ($idle_seconds !== false && $idle_seconds !== null && (int) $idle_seconds > 1800) {
                 $admin_timed_out = true;
             }
         } catch (Throwable $e) {}
@@ -1756,14 +1765,22 @@ function require_admin() {
         $_SESSION = [];
         if (ini_get("session.use_cookies")) {
             $params = session_get_cookie_params();
-            setcookie(session_name(), '', time() - 42000,
-                $params["path"], $params["domain"],
-                $params["secure"], $params["httponly"]
-            );
+            setcookie(session_name(), '', [
+                'expires'  => time() - 42000,
+                'path'     => $params['path'] ?: '/',
+                'domain'   => $params['domain'] ?? '',
+                'secure'   => (bool) $params['secure'],
+                'httponly' => (bool) $params['httponly'],
+                'samesite' => 'Lax',
+            ]);
         }
         @session_destroy();
         
-        session_start();
+        if (function_exists('dameos_start_session')) {
+            dameos_start_session();
+        } else {
+            @session_start();
+        }
         $_SESSION['toast_message'] = "Logged out due to 30 minutes of inactivity.";
         $_SESSION['toast_type'] = "info";
 
@@ -1774,11 +1791,25 @@ function require_admin() {
             exit;
         }
         
-        $base = app_base_url();
-        header("Location: " . $base . "auth/login");
+        $scheme   = (function_exists('dameos_is_https') && dameos_is_https()) ? 'https' : 'http';
+        $host     = (string) ($_SERVER['HTTP_HOST'] ?? '');
+        $reqUri   = (string) ($_SERVER['REQUEST_URI'] ?? '/');
+        $currUrl  = $host !== '' ? ($scheme . '://' . $host . $reqUri) : '';
+        $loginUrl = function_exists('dai_auth_url')
+            ? dai_auth_url('login' . ($currUrl !== '' ? '?redirect=' . rawurlencode($currUrl) : ''))
+            : (app_base_url() . 'auth/login');
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
+        header('Location: ' . $loginUrl, true, 302);
         exit;
     }
     $_SESSION['admin_last_activity'] = $now;
+    if ($active_token !== '') {
+        try {
+            auth_db()->prepare("UPDATE user_sessions SET last_active = NOW() WHERE session_token = ? OR session_token = ?")->execute([$active_token, hash('sha256', $active_token)]);
+        } catch (Throwable $e) {}
+    }
 }
 
 // 9. Global Settings & Google reCAPTCHA Verification Helpers
@@ -2798,9 +2829,10 @@ function log_activity($log_type, $action, $details = '') {
         // Fallback silently if file writing fails
     }
     
-    // 2. Save to MySQL database
+    // 2. Save to MySQL database (activity_logs lives in admin_db)
     try {
-        $stmt = $pdo->prepare("INSERT INTO activity_logs (log_type, action, details, ip_address, user_id) VALUES (?, ?, ?, ?, ?)");
+        $logPdo = function_exists('admin_db') ? admin_db() : $pdo;
+        $stmt = $logPdo->prepare("INSERT INTO activity_logs (log_type, action, details, ip_address, user_id) VALUES (?, ?, ?, ?, ?)");
         $stmt->execute([$log_type, $action, $details_str, $ip, $user_id]);
         return true;
     } catch (Throwable $db_ex) {
@@ -4874,7 +4906,7 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
             }
             $hash = hash('sha256', $token);
             try {
-                $stmt = auth_db()->prepare('SELECT status, activation_expires_at FROM users WHERE activation_token = ? LIMIT 1');
+                $stmt = auth_db()->prepare('SELECT status, (activation_expires_at IS NOT NULL AND activation_expires_at < NOW()) AS is_expired FROM users WHERE activation_token = ? LIMIT 1');
                 $stmt->execute([$hash]);
                 $row = $stmt->fetch(PDO::FETCH_ASSOC);
                 if (!is_array($row)) {
@@ -4883,7 +4915,7 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
                 if (strtolower((string) ($row['status'] ?? '')) === 'active') {
                     return 'active';
                 }
-                if (!empty($row['activation_expires_at']) && strtotime((string) $row['activation_expires_at']) < time()) {
+                if (!empty($row['is_expired'])) {
                     return 'expired';
                 }
                 return 'confirm';
@@ -4907,7 +4939,7 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
             $hash = hash('sha256', $token);
             try {
                 $conn = auth_db();
-                $stmt = $conn->prepare('SELECT id, status, activation_expires_at FROM users WHERE activation_token = ? LIMIT 1');
+                $stmt = $conn->prepare('SELECT id, status, (activation_expires_at IS NOT NULL AND activation_expires_at < NOW()) AS is_expired FROM users WHERE activation_token = ? LIMIT 1');
                 $stmt->execute([$hash]);
                 $row = $stmt->fetch(PDO::FETCH_ASSOC);
                 if (!is_array($row)) {
@@ -4916,7 +4948,7 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
                 if (strtolower((string) ($row['status'] ?? '')) === 'active') {
                     return ['state' => 'active', 'code' => 'account_already_active'];
                 }
-                if (!empty($row['activation_expires_at']) && strtotime((string) $row['activation_expires_at']) < time()) {
+                if (!empty($row['is_expired'])) {
                     return ['state' => 'expired', 'code' => 'activation_expired'];
                 }
 
