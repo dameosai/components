@@ -346,7 +346,7 @@ if (!function_exists('dameos_start_session')) {
  * ------------------------------------------------------------ */
 $activePortal = defined('DAMEOS_PORTAL') ? strtolower((string) DAMEOS_PORTAL) : '';
 
-if ($activePortal === 'dameosai') {
+if ($activePortal === 'dameosai' || $activePortal === 'admin') {
     /* === BEGIN DAMEOSAI RUNTIME === */
 /**
  * Dameosai - Database Configuration & Security Helpers
@@ -961,7 +961,11 @@ function send_whatsapp_verification_code(string $phone, string $code, string $pu
 $jwt_secret = !empty($_ENV['JWT_SECRET']) ? $_ENV['JWT_SECRET'] : hash_hmac('sha256', __FILE__, php_uname());
 $jwt_exp = (int)($_ENV['JWT_EXPIRATION'] ?? 86400);
 try {
-    $pdo = get_db_connection('dai');
+    if ($activePortal === 'admin' && class_exists('DameosRoutingPDO')) {
+        $pdo = new DameosRoutingPDO('admin');
+    } else {
+        $pdo = get_db_connection('dai');
+    }
     // Schema managed via SQL files in md/database/ (no runtime ALTER TABLE).
 } catch (Throwable $e) {
     dameos_write_log('config', 'error', 'dai_db_connect_failed', 'Database connection failed during DameosAI bootstrap.', ['error' => $e->getMessage()]);
@@ -1147,11 +1151,13 @@ if (preg_match('#(?:^|/)auth/[^/]+(?:\.php)?$#', $request_script)) {
 }
 
 // 4. Session Hijacking Protection (Regenerate session ID occasionally)
-if (!isset($_SESSION['created'])) {
-    $_SESSION['created'] = time();
-} else if (time() - $_SESSION['created'] > 1800) { // Every 30 minutes
-    session_regenerate_id(true);
-    $_SESSION['created'] = time();
+if (PHP_SAPI !== 'cli' && session_status() === PHP_SESSION_ACTIVE) {
+    if (!isset($_SESSION['created'])) {
+        $_SESSION['created'] = time();
+    } else if (time() - $_SESSION['created'] > 1800) { // Every 30 minutes
+        @session_regenerate_id(true);
+        $_SESSION['created'] = time();
+    }
 }
 
 // 5. XSS Prevention Sanitization Helper
@@ -1652,25 +1658,18 @@ function require_login() {
 
 // Device policy is a UI restriction, not a substitute for authorization.
 function admin_mobile_device() {
+    if (PHP_SAPI === 'cli') {
+        return false;
+    }
     return ($_SERVER['HTTP_SEC_CH_UA_MOBILE'] ?? '') === '?1'
-        || preg_match('/Android|iPhone|iPad|iPod|Mobile|IEMobile|Opera Mini/i', $_SERVER['HTTP_USER_AGENT'] ?? '') === 1;
+        || preg_match('/Android|iPhone|iPad|iPod|Tablet|Kindle|Silk|PlayBook|Mobile|IEMobile|Opera Mini|webOS|BlackBerry/i', $_SERVER['HTTP_USER_AGENT'] ?? '') === 1;
 }
 
-// Helper: Enforce admin requirement
+// Helper: Enforce admin requirement (supports admin, super-admin, and RBAC-authorized custom roles)
 function require_admin() {
     global $pdo, $current_user, $jwt_cookie_name, $is_secure_conn;
     $expects_json = strpos(strtolower($_SERVER['HTTP_ACCEPT'] ?? ''), 'application/json') !== false;
-    if (!$current_user || strtolower(trim($current_user['role'] ?? '')) !== 'admin') {
-        if ($expects_json) {
-            http_response_code(401);
-            header('Content-Type: application/json; charset=utf-8');
-            echo json_encode(['success' => false, 'message' => 'Your admin session is no longer active. Refresh the page and sign in again.']);
-            exit;
-        }
-        $base = app_base_url();
-        header("Location: " . $base . "index");
-        exit;
-    }
+    $site_dest    = function_exists('dai_site_url') ? dai_site_url() : 'https://dameosai.com/';
 
     if (admin_mobile_device()) {
         if ($expects_json) {
@@ -1678,16 +1677,54 @@ function require_admin() {
             header('Content-Type: application/json; charset=utf-8');
             echo json_encode(['success' => false, 'message' => 'Please use a desktop browser to access the admin panel.']);
         } else {
-            header('Location: ' . app_base_url() . 'index', true, 303);
+            header('Location: ' . ($site_dest !== '' ? $site_dest : 'https://dameosai.com/'), true, 302);
         }
         exit;
+    }
+
+    if (!$current_user && function_exists('admin_current_user')) {
+        $current_user = admin_current_user();
+    }
+    if (!$current_user && function_exists('dameos_sso_current_user')) {
+        $current_user = dameos_sso_current_user();
+    }
+
+    $role = strtolower(trim((string) ($current_user['role'] ?? '')));
+    $allowed = false;
+    if ($current_user && ($role === 'admin' || $role === 'super-admin')) {
+        $allowed = true;
+    } elseif ($current_user && function_exists('admin_user_can_access_portal') && function_exists('admin_current_module')) {
+        $allowed = admin_user_can_access_portal($role, admin_current_module());
+    }
+
+    if (!$allowed) {
+        if ($expects_json) {
+            http_response_code(401);
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['success' => false, 'message' => 'Your admin session is no longer active. Refresh the page and sign in again.']);
+            exit;
+        }
+        if (!$current_user && function_exists('dai_auth_url')) {
+            $scheme  = (function_exists('dameos_is_https') && dameos_is_https()) ? 'https' : 'http';
+            $host    = (string) ($_SERVER['HTTP_HOST'] ?? '');
+            $reqUri  = (string) ($_SERVER['REQUEST_URI'] ?? '/');
+            $currUrl = $host !== '' ? ($scheme . '://' . $host . $reqUri) : '';
+            header('Location: ' . dai_auth_url('login' . ($currUrl !== '' ? '?redirect=' . rawurlencode($currUrl) : '')), true, 302);
+            exit;
+        }
+        if (function_exists('dameos_error_page_url')) {
+            header('Location: ' . dameos_error_page_url(403), true, 302);
+            exit;
+        }
+        http_response_code(403);
+        exit('403 Forbidden');
     }
 
     // Inactivity check: 30 minutes = 1800 seconds (enforced against both PHP session and DB last_active)
     $now = time();
     $admin_timed_out = (isset($_SESSION['admin_last_activity']) && ($now - $_SESSION['admin_last_activity'] > 1800));
     $timeout_jwt = $_COOKIE[$jwt_cookie_name] ?? $_COOKIE['dameosai_jwt_token'] ?? null;
-    $active_token = (string)($_SESSION['user_session_token'] ?? '');
+    $active_token = (string)($_SESSION['user_session_token'] ?? ($_SESSION['auth_session_token'] ?? ''));
     if ($active_token === '' && $timeout_jwt) {
         $decoded_check = verify_jwt($timeout_jwt);
         if ($decoded_check && !empty($decoded_check['session_token'])) {
@@ -1696,8 +1733,8 @@ function require_admin() {
     }
     if (!$admin_timed_out && $active_token !== '' && !isset($_SESSION['admin_last_activity'])) {
         try {
-            $la_stmt = $pdo->prepare("SELECT last_active FROM user_sessions WHERE session_token = ? LIMIT 1");
-            $la_stmt->execute([$active_token]);
+            $la_stmt = auth_db()->prepare("SELECT last_active FROM user_sessions WHERE session_token = ? OR session_token = ? LIMIT 1");
+            $la_stmt->execute([$active_token, hash('sha256', $active_token)]);
             $last_active = $la_stmt->fetchColumn();
             if ($last_active !== false && $last_active !== null && ($now - strtotime((string)$last_active) > 1800)) {
                 $admin_timed_out = true;
@@ -1710,7 +1747,7 @@ function require_admin() {
         // Revoke server-side session & clear JWT cookie
         if ($active_token !== '') {
             try {
-                $pdo->prepare("DELETE FROM user_sessions WHERE session_token = ?")->execute([$active_token]);
+                auth_db()->prepare("DELETE FROM user_sessions WHERE session_token = ? OR session_token = ?")->execute([$active_token, hash('sha256', $active_token)]);
             } catch (Throwable $e) {}
         }
         clear_jwt_cookie();
@@ -2766,7 +2803,7 @@ function log_activity($log_type, $action, $details = '') {
         $stmt = $pdo->prepare("INSERT INTO activity_logs (log_type, action, details, ip_address, user_id) VALUES (?, ?, ?, ?, ?)");
         $stmt->execute([$log_type, $action, $details_str, $ip, $user_id]);
         return true;
-    } catch (PDOException $db_ex) {
+    } catch (Throwable $db_ex) {
         error_log('Activity log database insert failed: ' . $db_ex->getCode());
         return false;
     }
@@ -2774,6 +2811,7 @@ function log_activity($log_type, $action, $details = '') {
 
 // Record every dynamic PHP module request, even when it has no explicit action log.
 register_shutdown_function(static function (): void {
+    if (PHP_SAPI === 'cli') return;
     $path = (string)(parse_url($_SERVER['SCRIPT_NAME'] ?? '', PHP_URL_PATH) ?: '');
     $is_ajax = isset($_GET['ajax'])
         || strtolower((string)($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '')) === 'xmlhttprequest';
@@ -3288,20 +3326,20 @@ function generate_order_invoice_file($pdo, $order_identifier) {
 
 // 11. Load Global Settings Array & Maintenance Mode Redirect Check
 try {
-    $settings_stmt = $pdo->query("SELECT setting_key, setting_value FROM settings");
+    $settings_stmt = admin_db()->query("SELECT setting_key, setting_value FROM settings");
     $global_settings = $settings_stmt->fetchAll(PDO::FETCH_KEY_PAIR);
-} catch (PDOException $e) {
+} catch (Throwable $e) {
     $global_settings = [];
 }
 
 // Auto-ensure locale, multi-currency, tax, and discount_start_time columns exist (runs once per session)
-if (isset($pdo) && $pdo instanceof PDO) {
+if ($activePortal === 'dameosai' && isset($pdo) && $pdo instanceof PDO) {
     ensure_locale_currency_schema($pdo);
 }
 
 $db_maintenance = $global_settings['maintenance_mode'] ?? '0';
 
-if ($db_maintenance === '1') {
+if ($activePortal === 'dameosai' && $db_maintenance === '1') {
     $is_admin_user = ($current_user && ($current_user['role'] ?? '') === 'admin');
     $request_uri = $_SERVER['SCRIPT_NAME'] ?? '';
     
