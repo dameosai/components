@@ -146,6 +146,8 @@ if (!function_exists('dameos_render_profile_card')) {
 .dprof-upload-label{display:inline-flex;align-items:center;justify-content:center;gap:8px;width:100%;padding:10px 14px;border-radius:12px;background:#eff6ff;border:1px dashed #60a5fa;color:#0066ff;font-size:12px;font-weight:700;cursor:pointer;transition:background 0.15s ease,border-color 0.15s ease}
 .dprof-upload-label:hover{background:#dbeafe;border-color:#0066ff}
 .dprof-upload-hint{margin:8px 0 0;font-size:11px;color:#94a3b8}
+.dprof-upload-now-btn{margin-top:10px;width:100%}
+.dprof-upload-now-btn[hidden]{display:none !important}
 .dprof-section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:14px;margin-bottom:20px;border-bottom:1px solid #f1f5f9}
 .dprof-section-title{margin:0;font-size:16px;font-weight:700;color:var(--dp-text)}
 .dprof-status-chip{font-size:11px;font-weight:600;padding:4px 10px;border-radius:999px;background:#f1f5f9;color:#475569}
@@ -197,6 +199,7 @@ if (!function_exists('dameos_render_profile_card')) {
         <input type="hidden" name="<?php echo $esc($csrfName); ?>" value="<?php echo $esc($csrfToken); ?>">
         <input type="hidden" name="update_bio" value="1">
         <input type="hidden" name="action" value="profile">
+        <input type="hidden" id="dprof-upload-only" name="upload_avatar" value="">
 
         <!-- Left Card: Synchronized Avatar + Summary + Upload (visible only in Edit mode) -->
         <aside class="dprof-card dprof-avatar-card">
@@ -221,8 +224,9 @@ if (!function_exists('dameos_render_profile_card')) {
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
                     <span id="dprof-upload-label-text">Change Profile Photo</span>
                 </label>
-                <input type="file" id="dprof-avatar-file" name="avatar_image" accept="image/jpeg,image/png,image/webp" style="display:none" disabled>
-                <p class="dprof-upload-hint">JPG, PNG, or WEBP · Max 2MB</p>
+                <input type="file" id="dprof-avatar-file" name="avatar_image" accept="image/jpeg,image/png,image/webp,image/gif" style="display:none" disabled>
+                <button type="submit" id="dprof-upload-now-btn" class="dprof-btn dprof-btn-primary dprof-upload-now-btn" formnovalidate hidden>Upload Photo Now</button>
+                <p class="dprof-upload-hint" id="dprof-upload-hint">JPG, PNG, WEBP, or GIF · Max 5MB</p>
             </div>
 
             <div class="dprof-meta-list">
@@ -331,6 +335,9 @@ if (!function_exists('dameos_render_profile_card')) {
     const uploadBox = document.getElementById('dprof-upload-box');
     const fileInput = document.getElementById('dprof-avatar-file');
     const uploadLabelText = document.getElementById('dprof-upload-label-text');
+    const uploadNowBtn = document.getElementById('dprof-upload-now-btn');
+    const uploadOnlyInput = document.getElementById('dprof-upload-only');
+    const uploadHint = document.getElementById('dprof-upload-hint');
     const modeChip = document.getElementById('dprof-mode-chip');
     const avatarImg = document.getElementById('dprof-avatar-img');
     const avatarInit = document.getElementById('dprof-avatar-initials');
@@ -355,6 +362,8 @@ if (!function_exists('dameos_render_profile_card')) {
         });
         if (fileInput) fileInput.disabled = !editing;
         if (uploadBox) uploadBox.hidden = !editing;
+        if (!editing && uploadNowBtn) uploadNowBtn.hidden = true;
+        if (!editing && uploadOnlyInput) uploadOnlyInput.value = '';
         if (actionsBar) actionsBar.hidden = !editing;
         if (editBtn) editBtn.hidden = editing;
         if (modeChip) {
@@ -373,6 +382,9 @@ if (!function_exists('dameos_render_profile_card')) {
         editableSelects.forEach((el) => { el.value = originals.get(el) ?? ''; });
         if (fileInput) fileInput.value = '';
         if (uploadLabelText) uploadLabelText.textContent = 'Change Profile Photo';
+        if (uploadHint) uploadHint.textContent = 'JPG, PNG, WEBP, or GIF · Max 5MB';
+        if (uploadNowBtn) uploadNowBtn.hidden = true;
+        if (uploadOnlyInput) uploadOnlyInput.value = '';
         if (avatarImg && avatarInit) {
             if (origImgVisible) {
                 avatarImg.src = origImgSrc;
@@ -391,10 +403,61 @@ if (!function_exists('dameos_render_profile_card')) {
         phoneLocal.value = phoneLocal.value.replace(/\D+/g, '').slice(0, 15);
     });
 
+    // Compress oversized images (> 1.4MB) on client canvas so shared-host PHP upload limits never reject phone photos
+    const compressImageIfNeeded = (file, done) => {
+        if (!file || file.size <= 1400000 || file.type === 'image/gif' || typeof DataTransfer === 'undefined') {
+            done(file);
+            return;
+        }
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+            const img = new Image();
+            img.onload = () => {
+                try {
+                    const maxDim = 900;
+                    let w = img.naturalWidth || img.width;
+                    let h = img.naturalHeight || img.height;
+                    if (w > maxDim || h > maxDim) {
+                        const scale = Math.min(maxDim / w, maxDim / h);
+                        w = Math.max(1, Math.round(w * scale));
+                        h = Math.max(1, Math.round(h * scale));
+                    }
+                    const canvas = document.createElement('canvas');
+                    canvas.width = w;
+                    canvas.height = h;
+                    const ctx = canvas.getContext('2d');
+                    if (!ctx) { done(file); return; }
+                    ctx.drawImage(img, 0, 0, w, h);
+                    canvas.toBlob((blob) => {
+                        if (!blob || blob.size >= file.size) { done(file); return; }
+                        const base = (file.name || 'avatar').replace(/\.[^.]+$/, '');
+                        const compressed = new File([blob], base + '.jpg', { type: 'image/jpeg', lastModified: Date.now() });
+                        const dt = new DataTransfer();
+                        dt.items.add(compressed);
+                        fileInput.files = dt.files;
+                        done(compressed);
+                    }, 'image/jpeg', 0.88);
+                } catch (_) {
+                    done(file);
+                }
+            };
+            img.onerror = () => done(file);
+            img.src = ev.target && typeof ev.target.result === 'string' ? ev.target.result : '';
+        };
+        reader.onerror = () => done(file);
+        reader.readAsDataURL(file);
+    };
+
     fileInput?.addEventListener('change', () => {
         const f = fileInput.files && fileInput.files[0];
-        if (!f) return;
+        if (!f) {
+            if (uploadNowBtn) uploadNowBtn.hidden = true;
+            return;
+        }
         if (uploadLabelText) uploadLabelText.textContent = f.name.length > 24 ? f.name.slice(0, 21) + '...' : f.name;
+        if (uploadHint) uploadHint.textContent = 'Ready to upload — click "Upload Photo Now" or "Save Changes".';
+        if (uploadNowBtn) uploadNowBtn.hidden = false;
+
         const reader = new FileReader();
         reader.onload = (ev) => {
             if (avatarImg && avatarInit && ev.target && typeof ev.target.result === 'string') {
@@ -404,13 +467,30 @@ if (!function_exists('dameos_render_profile_card')) {
             }
         };
         reader.readAsDataURL(f);
+
+        compressImageIfNeeded(f, () => {});
+    });
+
+    uploadNowBtn?.addEventListener('click', () => {
+        if (uploadOnlyInput) uploadOnlyInput.value = '1';
+    });
+
+    saveBtn?.addEventListener('click', () => {
+        if (uploadOnlyInput) uploadOnlyInput.value = '';
     });
 
     form.addEventListener('submit', () => {
-        if (saveBtn) {
-            saveBtn.disabled = true;
-            saveBtn.textContent = 'Saving...';
-        }
+        if (fileInput) fileInput.disabled = false;
+        setTimeout(() => {
+            if (saveBtn) {
+                saveBtn.disabled = true;
+                saveBtn.textContent = 'Saving...';
+            }
+            if (uploadNowBtn && !uploadNowBtn.hidden) {
+                uploadNowBtn.disabled = true;
+                uploadNowBtn.textContent = 'Uploading...';
+            }
+        }, 0);
     });
 })();
 </script>

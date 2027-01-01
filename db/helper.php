@@ -1197,18 +1197,14 @@ function safe_http_url(string $url): ?string {
 }
 
 function private_uploads_root(): string {
-    $env_dir = trim((string)($_ENV['PRIVATE_UPLOADS_DIR'] ?? ''));
-    if ($env_dir !== '') {
-        return rtrim($env_dir, '/\\');
-    }
-    return '/home/sites/31a/f/ff536b85a5/uploads';
+    return dameos_uploads_root();
 }
 
 function upload_subdir(string $subdir): string {
     $subdir = trim($subdir, '/\\');
     $dir = private_uploads_root() . ($subdir !== '' ? DIRECTORY_SEPARATOR . $subdir : '');
     if (!is_dir($dir)) {
-        @mkdir($dir, 0750, true);
+        @mkdir($dir, 0755, true);
     }
     return rtrim($dir, '/\\') . DIRECTORY_SEPARATOR;
 }
@@ -1230,10 +1226,11 @@ function resolve_upload_path(string $rel_path, string $allowed_subdir = ''): ?st
         return null;
     }
     $sub_rel = preg_replace('#^/?uploads/#i', '', ltrim($rel_path, '/')) ?? '';
-    $roots = array_unique([
-        private_uploads_root(),
+    $roots = array_values(array_unique(array_filter([
+        dameos_uploads_root(),
         dirname(__DIR__) . DIRECTORY_SEPARATOR . 'uploads',
-    ]);
+        defined('DAMEOS_APP_ROOT') ? rtrim((string) DAMEOS_APP_ROOT, '/\\') . DIRECTORY_SEPARATOR . 'uploads' : '',
+    ])));
     foreach ($roots as $root) {
         $base_dir = $root;
         if ($allowed_subdir !== '') {
@@ -5594,16 +5591,45 @@ if (!function_exists('dameos_sso_current_user')) {
  * 8. Unified Cross-Portal Avatar, Initials & Synchronized Profile API
  *    Shared across DameosAI, Admin, LMS, HRMS, PMS, and Support.
  * ------------------------------------------------------------ */
+if (!function_exists('dameos_uploads_root')) {
+    /**
+     * Authoritative centralized uploads root directory shared across all portals.
+     */
+    function dameos_uploads_root(): string
+    {
+        $envDir = trim((string) (dameos_env('PRIVATE_UPLOADS_DIR', '') ?? ($_ENV['PRIVATE_UPLOADS_DIR'] ?? '')));
+        if ($envDir !== '') {
+            return rtrim($envDir, '/\\');
+        }
+        return rtrim(dameos_base_path(), '/\\') . DIRECTORY_SEPARATOR . 'uploads';
+    }
+}
+
 if (!function_exists('dameos_avatars_upload_dir')) {
     function dameos_avatars_upload_dir(): string
     {
-        $envDir = trim((string) (dameos_env('PRIVATE_UPLOADS_DIR', '') ?? ''));
-        $root   = $envDir !== '' ? rtrim($envDir, '/\\') : (dameos_base_path() . DIRECTORY_SEPARATOR . 'uploads');
-        $dir    = $root . DIRECTORY_SEPARATOR . 'avatars';
+        $root = dameos_uploads_root();
+        if (!is_dir($root)) {
+            @mkdir($root, 0755, true);
+        }
+        $dir = $root . DIRECTORY_SEPARATOR . 'avatars';
         if (!is_dir($dir)) {
-            @mkdir($dir, 0750, true);
+            @mkdir($dir, 0755, true);
         }
         return $dir . DIRECTORY_SEPARATOR;
+    }
+}
+
+if (!function_exists('dameos_post_exceeded_limit')) {
+    /**
+     * Detects when PHP silently discarded $_POST and $_FILES because the upload exceeded `post_max_size`.
+     */
+    function dameos_post_exceeded_limit(): bool
+    {
+        return (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST')
+            && empty($_POST)
+            && empty($_FILES)
+            && ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > 0);
     }
 }
 
@@ -5703,9 +5729,7 @@ if (!function_exists('dameos_user_avatar_url')) {
 
         // Append filemtime cache-buster when file exists in shared uploads directory
         $sub = preg_replace('#^uploads/#i', '', $clean) ?? '';
-        $envDir = trim((string) (dameos_env('PRIVATE_UPLOADS_DIR', '') ?? ''));
-        $uploadRoot = $envDir !== '' ? rtrim($envDir, '/\\') : (dameos_base_path() . DIRECTORY_SEPARATOR . 'uploads');
-        $diskPath = $uploadRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $sub);
+        $diskPath = dameos_uploads_root() . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $sub);
         if (is_file($diskPath)) {
             $ver = (int) @filemtime($diskPath);
             if ($ver > 0) {
@@ -5800,38 +5824,108 @@ if (!function_exists('dameos_profile_save_avatar')) {
      */
     function dameos_profile_save_avatar(string $userId, array $file, string $currentImage = ''): array
     {
-        if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || empty($file['tmp_name'])) {
-            return ['ok' => false, 'error' => 'Please select a valid image file to upload.', 'path' => ''];
-        }
-        if ((int) ($file['size'] ?? 0) > 2 * 1024 * 1024) {
-            return ['ok' => false, 'error' => 'Profile image must be smaller than 2MB.', 'path' => ''];
+        $errCode = (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE);
+        if ($errCode !== UPLOAD_ERR_OK) {
+            $errMap = [
+                UPLOAD_ERR_INI_SIZE   => 'Selected image exceeds the server upload limit. Please choose a smaller image.',
+                UPLOAD_ERR_FORM_SIZE  => 'Selected image exceeds the allowed form upload limit.',
+                UPLOAD_ERR_PARTIAL    => 'The image upload was interrupted. Please try again.',
+                UPLOAD_ERR_NO_FILE    => 'Please select an image file to upload.',
+                UPLOAD_ERR_NO_TMP_DIR => 'Server temporary upload directory is missing.',
+                UPLOAD_ERR_CANT_WRITE => 'Server could not write the uploaded file to disk.',
+                UPLOAD_ERR_EXTENSION  => 'A server extension blocked this file upload.',
+            ];
+            $msg = $errMap[$errCode] ?? 'Please select a valid image file to upload.';
+            dameos_write_log('profile', 'warning', 'avatar_upload_error', $msg, ['user_id' => $userId, 'error_code' => $errCode]);
+            return ['ok' => false, 'error' => $msg, 'path' => ''];
         }
 
-        $ext = strtolower(pathinfo((string) ($file['name'] ?? ''), PATHINFO_EXTENSION));
-        $allowedExts = ['jpg', 'jpeg', 'png', 'webp'];
-        $finfo = @finfo_open(FILEINFO_MIME_TYPE);
-        $mime  = $finfo ? (string) @finfo_file($finfo, (string) $file['tmp_name']) : '';
-        if ($finfo) {
-            @finfo_close($finfo);
+        $tmpPath = (string) ($file['tmp_name'] ?? '');
+        if ($tmpPath === '' || !is_file($tmpPath)) {
+            return ['ok' => false, 'error' => 'Uploaded temporary file was not found. Please try again.', 'path' => ''];
         }
+        if ((int) ($file['size'] ?? 0) > 5 * 1024 * 1024) {
+            return ['ok' => false, 'error' => 'Profile image must be smaller than 5MB.', 'path' => ''];
+        }
+
+        // Detect authoritative MIME type with safe fallbacks if fileinfo is unavailable
+        $mime = '';
+        if (function_exists('finfo_open')) {
+            $finfo = @finfo_open(FILEINFO_MIME_TYPE);
+            if ($finfo) {
+                $mime = strtolower(trim((string) @finfo_file($finfo, $tmpPath)));
+                @finfo_close($finfo);
+            }
+        }
+        if ($mime === '' || $mime === 'application/octet-stream') {
+            $imgInfo = @getimagesize($tmpPath);
+            if (is_array($imgInfo) && !empty($imgInfo['mime'])) {
+                $mime = strtolower(trim((string) $imgInfo['mime']));
+            }
+        }
+        if ($mime === '' && function_exists('mime_content_type')) {
+            $mime = strtolower(trim((string) @mime_content_type($tmpPath)));
+        }
+
+        $mimeAliases = [
+            'image/pjpeg' => 'image/jpeg',
+            'image/jpg'   => 'image/jpeg',
+            'image/x-png' => 'image/png',
+        ];
+        if (isset($mimeAliases[$mime])) {
+            $mime = $mimeAliases[$mime];
+        }
+
         $mimeToExt = [
             'image/jpeg' => 'jpg',
             'image/png'  => 'png',
             'image/webp' => 'webp',
+            'image/gif'  => 'gif',
         ];
-        if (!in_array($ext, $allowedExts, true) || !isset($mimeToExt[$mime])) {
-            return ['ok' => false, 'error' => 'Only JPG, PNG, and WEBP images are allowed.', 'path' => ''];
+        if (!isset($mimeToExt[$mime])) {
+            dameos_write_log('profile', 'warning', 'avatar_invalid_mime', 'Rejected unsupported avatar MIME type.', ['user_id' => $userId, 'mime' => $mime, 'name' => (string) ($file['name'] ?? '')]);
+            return ['ok' => false, 'error' => 'Only JPG, PNG, WEBP, and GIF images are allowed.', 'path' => ''];
         }
 
         $uploadDir = dameos_avatars_upload_dir();
-        $safeExt   = $mimeToExt[$mime];
-        $filename  = 'avatar_' . preg_replace('/[^a-zA-Z0-9_-]/', '', $userId) . '_' . bin2hex(random_bytes(6)) . '.' . $safeExt;
-        $destPath  = $uploadDir . $filename;
+        if (!is_dir($uploadDir) || !is_writable($uploadDir)) {
+            @mkdir($uploadDir, 0755, true);
+            @chmod($uploadDir, 0755);
+        }
+        if (!is_dir($uploadDir) || !is_writable($uploadDir)) {
+            dameos_write_log('profile', 'error', 'avatar_dir_unwritable', 'Avatars upload directory is not writable.', [
+                'user_id'     => $userId,
+                'upload_dir'  => $uploadDir,
+                'is_dir'      => is_dir($uploadDir),
+                'is_writable' => is_writable($uploadDir),
+            ]);
+            return ['ok' => false, 'error' => 'Uploads directory is not writable. Please check folder permissions for uploads/avatars.', 'path' => ''];
+        }
 
-        if (!@move_uploaded_file((string) $file['tmp_name'], $destPath)) {
-            dameos_write_log('profile', 'error', 'avatar_move_failed', 'Unable to move uploaded avatar file.', ['user_id' => $userId]);
+        $safeExt  = $mimeToExt[$mime];
+        $filename = 'avatar_' . preg_replace('/[^a-zA-Z0-9_-]/', '', $userId) . '_' . bin2hex(random_bytes(6)) . '.' . $safeExt;
+        $destPath = $uploadDir . $filename;
+
+        $moved = is_uploaded_file($tmpPath)
+            ? @move_uploaded_file($tmpPath, $destPath)
+            : @rename($tmpPath, $destPath);
+        if (!$moved) {
+            // Fallback copy+unlink if cross-device temp directory blocked move
+            if (@copy($tmpPath, $destPath)) {
+                @unlink($tmpPath);
+                $moved = true;
+            }
+        }
+        if (!$moved || !is_file($destPath)) {
+            $lastErr = error_get_last();
+            dameos_write_log('profile', 'error', 'avatar_move_failed', 'Unable to save uploaded avatar file.', [
+                'user_id'    => $userId,
+                'upload_dir' => $uploadDir,
+                'php_error'  => is_array($lastErr) ? ($lastErr['message'] ?? '') : '',
+            ]);
             return ['ok' => false, 'error' => 'Unable to save the uploaded image. Check uploads/avatars permissions.', 'path' => ''];
         }
+        @chmod($destPath, 0644);
 
         $dbPath = 'uploads/avatars/' . $filename;
         try {
@@ -5872,8 +5966,8 @@ if (!function_exists('dameos_profile_update')) {
             return ['ok' => false, 'error' => 'Account record not found.', 'success' => '', 'user' => null];
         }
 
-        // Standalone avatar-only upload
-        $isAvatarOnly = !empty($post['upload_avatar']) && empty($post['update_bio']);
+        // Standalone avatar-only upload (triggered by "Upload Photo Now" button in Edit mode)
+        $isAvatarOnly = !empty($post['upload_avatar']);
         if ($isAvatarOnly) {
             if (!is_array($avatarFile)) {
                 return ['ok' => false, 'error' => 'Please choose an image file first.', 'success' => '', 'user' => $existing];

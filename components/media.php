@@ -100,6 +100,7 @@ if ($is_private) {
         exit('Forbidden.');
     }
     header('Cache-Control: public, max-age=86400');
+    header('Cross-Origin-Resource-Policy: cross-origin');
 }
 
 // 3. Stream file
