@@ -3532,30 +3532,18 @@ function lms_ensure_dai_users_schema(PDO $pdo): void
     // Schema managed via SQL files in md/database/ (no runtime DDL).
 }
 
-function dai_db(): PDO
-{
-    static $pdo = null;
-    if ($pdo instanceof PDO) {
-        return $pdo;
+if (!function_exists('dai_db')) {
+    function dai_db(): PDO
+    {
+        return get_db_connection('dai');
     }
-    $pdo = lms_connect_pdo('DAI_DB', 'DameosAI');
-    if (AUTO_MIGRATE) {
-        lms_ensure_dai_users_schema($pdo);
-    }
-    return $pdo;
 }
 
-function db(): PDO
-{
-    static $pdo = null;
-    if ($pdo instanceof PDO) {
-        return $pdo;
+if (!function_exists('db')) {
+    function db(): PDO
+    {
+        return lms_db();
     }
-    $pdo = lms_connect_pdo('LMS_DB', 'DameosAI LMS');
-    if (AUTO_MIGRATE) {
-        lms_ensure_schema($pdo);
-    }
-    return $pdo;
 }
 
 // =========================================================================
@@ -3566,8 +3554,6 @@ function lms_ensure_schema(PDO $pdo): void
 {
     // Schema managed via SQL files in md/database/ (no runtime DDL).
 }
-
-require_once __DIR__ . '/helpers.php';
     /* === END LMS RUNTIME === */
 
     /* === BEGIN LMS HELPERS === */
