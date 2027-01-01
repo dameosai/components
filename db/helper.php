@@ -1553,78 +1553,83 @@ function clear_jwt_cookie() {
     setcookie('dameosai_jwt_token', '', $opts);
 }
 
-// Check both primary cookie and legacy name if present
+// Check both primary cookie and legacy name if present (auth_db + HS256 JWT / session fallback)
 $active_jwt = $_COOKIE[$jwt_cookie_name] ?? $_COOKIE['dameosai_jwt_token'] ?? null;
 
 if ($active_jwt) {
-    $decoded = verify_jwt($active_jwt);
-    if ($decoded) {
+    $decoded = function_exists('dameos_jwt_decode') ? dameos_jwt_decode((string) $active_jwt) : null;
+    if (!$decoded && function_exists('verify_jwt')) {
+        $decoded = verify_jwt($active_jwt);
+    }
+    if (is_array($decoded) && !empty($decoded['id'])) {
         $session_valid = !empty($decoded['session_token']);
         if ($session_valid) {
             try {
-                $sess_stmt = $pdo->prepare("SELECT id FROM user_sessions WHERE session_token = ? AND user_id = ?");
-                $sess_stmt->execute([$decoded['session_token'], $decoded['id']]);
+                $tok = (string) $decoded['session_token'];
+                $authPdo = auth_db();
+                $sess_stmt = $authPdo->prepare("SELECT id FROM user_sessions WHERE (session_token = ? OR session_token = ?) AND user_id = ? LIMIT 1");
+                $sess_stmt->execute([$tok, hash('sha256', $tok), (string) $decoded['id']]);
                 if (!$sess_stmt->fetch()) {
                     $session_valid = false;
                 } else {
-                    // Update last active
-                    $upd_sess = $pdo->prepare("UPDATE user_sessions SET last_active = CURRENT_TIMESTAMP WHERE session_token = ?");
-                    $upd_sess->execute([$decoded['session_token']]);
+                    $authPdo->prepare("UPDATE user_sessions SET last_active = CURRENT_TIMESTAMP WHERE session_token = ? OR session_token = ?")
+                        ->execute([$tok, hash('sha256', $tok)]);
                 }
-            } catch (PDOException $e) {
+            } catch (Throwable $e) {
                 $session_valid = false;
             }
         }
-        
+
         if (!$session_valid) {
             clear_jwt_cookie();
         } else {
-            // Fetch fresh user data from database to ensure up-to-date role/details
-            $stmt = $pdo->prepare("SELECT id, name, email, phone, role, profile_image, first_name, last_name, company_name, failed_attempts, locked_until FROM users WHERE id = ?");
-            $stmt->execute([$decoded['id']]);
-            $db_user = $stmt->fetch();
-            if ($db_user) {
-                // Check if user is currently locked out
-                $now = date('Y-m-d H:i:s');
-                if ($db_user['locked_until'] && $db_user['locked_until'] > $now) {
-                    // Clear cookie if locked out
-                    clear_jwt_cookie();
-                } else {
-                    $current_user = $db_user;
+            try {
+                $stmt = auth_db()->prepare("SELECT id, name, email, phone, role, profile_image, first_name, last_name, company_name, failed_attempts, locked_until FROM users WHERE id = ? LIMIT 1");
+                $stmt->execute([(string) $decoded['id']]);
+                $db_user = $stmt->fetch(PDO::FETCH_ASSOC);
+                if (is_array($db_user)) {
+                    $now = date('Y-m-d H:i:s');
+                    if (!empty($db_user['locked_until']) && $db_user['locked_until'] > $now) {
+                        clear_jwt_cookie();
+                    } else {
+                        $current_user = $db_user;
+                    }
                 }
+            } catch (Throwable $e) {
+                // Non-fatal
             }
         }
     } else {
-        // Expired or invalid token, clear cookie
         clear_jwt_cookie();
     }
 }
 
 // Session fallback authentication if cookie wasn't provided or blocked
-if (!$current_user && !empty($_SESSION['user_id'])) {
-    $session_token = (string)($_SESSION['user_session_token'] ?? '');
-    if ($session_token === '') {
-        unset($_SESSION['user_id'], $_SESSION['user_session_token'], $_SESSION['user_session_id']);
+if (!$current_user && (!empty($_SESSION['user_id']) || !empty($_SESSION['auth_user_id']))) {
+    $sess_uid      = (string) ($_SESSION['user_id'] ?? $_SESSION['auth_user_id'] ?? '');
+    $session_token = (string) ($_SESSION['user_session_token'] ?? $_SESSION['auth_session_token'] ?? '');
+    if ($sess_uid === '' || $session_token === '') {
+        unset($_SESSION['user_id'], $_SESSION['auth_user_id'], $_SESSION['user_session_token'], $_SESSION['auth_session_token'], $_SESSION['user_session_id']);
     } else {
         try {
-            $sess_stmt = $pdo->prepare("SELECT id FROM user_sessions WHERE session_token = ? AND user_id = ? LIMIT 1");
-            $sess_stmt->execute([$session_token, $_SESSION['user_id']]);
+            $authPdo = auth_db();
+            $sess_stmt = $authPdo->prepare("SELECT id FROM user_sessions WHERE (session_token = ? OR session_token = ?) AND user_id = ? LIMIT 1");
+            $sess_stmt->execute([$session_token, hash('sha256', $session_token), $sess_uid]);
             if ($sess_stmt->fetchColumn()) {
-                $stmt = $pdo->prepare("SELECT id, name, email, phone, role, profile_image, first_name, last_name, company_name, failed_attempts, locked_until FROM users WHERE id = ?");
-                $stmt->execute([$_SESSION['user_id']]);
-                $db_user = $stmt->fetch();
-                if ($db_user) {
+                $stmt = $authPdo->prepare("SELECT id, name, email, phone, role, profile_image, first_name, last_name, company_name, failed_attempts, locked_until FROM users WHERE id = ? LIMIT 1");
+                $stmt->execute([$sess_uid]);
+                $db_user = $stmt->fetch(PDO::FETCH_ASSOC);
+                if (is_array($db_user)) {
                     $now = date('Y-m-d H:i:s');
-                    if (!($db_user['locked_until'] && $db_user['locked_until'] > $now)) {
+                    if (empty($db_user['locked_until']) || $db_user['locked_until'] <= $now) {
                         $current_user = $db_user;
                     }
                 }
             } else {
-                // Session was revoked server-side
-                unset($_SESSION['user_id'], $_SESSION['user_session_token'], $_SESSION['user_session_id']);
+                unset($_SESSION['user_id'], $_SESSION['auth_user_id'], $_SESSION['user_session_token'], $_SESSION['auth_session_token'], $_SESSION['user_session_id']);
             }
-        } catch (PDOException $e) {
-            unset($_SESSION['user_id'], $_SESSION['user_session_token'], $_SESSION['user_session_id']);
+        } catch (Throwable $e) {
+            unset($_SESSION['user_id'], $_SESSION['auth_user_id'], $_SESSION['user_session_token'], $_SESSION['auth_session_token'], $_SESSION['user_session_id']);
         }
     }
 }
@@ -3856,20 +3861,25 @@ function current_user(): ?array
                 ?? $_COOKIE['dameosai_jwt_token']
                 ?? null;
             if (is_string($cookieToken) && $cookieToken !== '') {
-                $decoded = verify_jwt_hex($cookieToken);
-                if ($decoded && !empty($decoded['session_token'])) {
-                    $sess = $daiPdo->prepare('SELECT id FROM user_sessions WHERE session_token = ? AND user_id = ? LIMIT 1');
-                    $sess->execute([(string) $decoded['session_token'], (string) $decoded['id']]);
+                $decoded = function_exists('dameos_jwt_decode') ? dameos_jwt_decode($cookieToken) : null;
+                if (!$decoded) {
+                    $decoded = verify_jwt_hex($cookieToken);
+                }
+                if (is_array($decoded) && !empty($decoded['id']) && !empty($decoded['session_token'])) {
+                    $tok  = (string) $decoded['session_token'];
+                    $sess = $daiPdo->prepare('SELECT id FROM user_sessions WHERE (session_token = ? OR session_token = ?) AND user_id = ? LIMIT 1');
+                    $sess->execute([$tok, hash('sha256', $tok), (string) $decoded['id']]);
                     if ($sess->fetch()) {
-                        $daiPdo->prepare('UPDATE user_sessions SET last_active = CURRENT_TIMESTAMP WHERE session_token = ?')
-                            ->execute([(string) $decoded['session_token']]);
+                        $daiPdo->prepare('UPDATE user_sessions SET last_active = CURRENT_TIMESTAMP WHERE session_token = ? OR session_token = ?')
+                            ->execute([$tok, hash('sha256', $tok)]);
                         $userId = (string) $decoded['id'];
                         $_SESSION['user_id'] = $userId;
-                        $_SESSION['session_token'] = (string) $decoded['session_token'];
+                        $_SESSION['auth_user_id'] = $userId;
+                        $_SESSION['session_token'] = $tok;
                     } else {
                         clear_jwt_cookie();
                     }
-                } elseif ($decoded === null) {
+                } else {
                     clear_jwt_cookie();
                 }
             }
@@ -4542,8 +4552,8 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
                 return null;
             }
             try {
-                $stmt = auth_db()->prepare('SELECT * FROM users WHERE email = ? OR username = ? LIMIT 1');
-                $stmt->execute([strtolower($id), $id]);
+                $stmt = auth_db()->prepare('SELECT * FROM users WHERE email = ? OR username = ? OR name = ? LIMIT 1');
+                $stmt->execute([strtolower($id), $id, $id]);
                 $row = $stmt->fetch(PDO::FETCH_ASSOC);
                 return is_array($row) ? $row : null;
             } catch (Throwable $e) {
@@ -4610,34 +4620,73 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
 
     if (!function_exists('dameos_auth_create_session')) {
         /**
-         * Creates a persisted `user_sessions` row and rotates PHP session ID.
+         * Creates a persisted `user_sessions` row, rotates PHP session ID,
+         * and sets the cross-subdomain `.dameosai.com` HS256 JWT SSO cookie.
          * @param array<string, mixed> $user
          */
         function dameos_auth_create_session(array $user, int $ttlSeconds = 86400): bool
         {
             $userId       = (string) ($user['id'] ?? '');
+            $role         = (string) ($user['role'] ?? 'user');
             $sessionToken = bin2hex(random_bytes(32));
+            $tokenHash    = hash('sha256', $sessionToken);
             $expiresAt    = gmdate('Y-m-d H:i:s', time() + max(300, $ttlSeconds));
             $ip           = (string) ($_SERVER['HTTP_CF_CONNECTING_IP'] ?? $_SERVER['REMOTE_ADDR'] ?? '');
             $ua           = substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255);
 
+            $dbSaved = false;
             try {
                 auth_db()->prepare(
                     'INSERT INTO user_sessions (user_id, session_token, ip_address, user_agent, expires_at) VALUES (?, ?, ?, ?, ?)'
-                )->execute([$userId, hash('sha256', $sessionToken), $ip, $ua, $expiresAt]);
+                )->execute([$userId, $tokenHash, $ip, $ua, $expiresAt]);
+                $dbSaved = true;
             } catch (Throwable $e) {
-                dameos_write_log('auth-login', 'error', 'session_insert_failed', 'Failed creating user_sessions row.', ['error' => $e->getMessage()]);
-                return false;
+                // Backward-compatible fallback if live user_sessions table does not yet have expires_at
+                try {
+                    auth_db()->prepare(
+                        'INSERT INTO user_sessions (user_id, session_token, ip_address, user_agent) VALUES (?, ?, ?, ?)'
+                    )->execute([$userId, $tokenHash, $ip, $ua]);
+                    $dbSaved = true;
+                } catch (Throwable $e2) {
+                    dameos_write_log('auth-login', 'error', 'session_insert_failed', 'Failed creating user_sessions row.', ['error' => $e2->getMessage()]);
+                }
             }
 
-            @session_regenerate_id(true);
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                @session_regenerate_id(true);
+            }
             $_SESSION['auth_user_id']       = $userId;
             $_SESSION['user_id']            = $userId;
-            $_SESSION['auth_user_role']     = (string) ($user['role'] ?? 'user');
-            $_SESSION['user_role']          = (string) ($user['role'] ?? 'user');
+            $_SESSION['auth_user_role']     = $role;
+            $_SESSION['user_role']          = $role;
             $_SESSION['auth_session_token'] = $sessionToken;
+            $_SESSION['user_session_token'] = $sessionToken;
+            $_SESSION['session_token']      = $sessionToken;
 
-            dameos_write_log('auth-login', 'info', 'login_succeeded', 'User session created.', ['user_id' => $userId]);
+            // Issue cross-subdomain `.dameosai.com` JWT SSO cookie so all portals authenticate even across PHP-FPM pools
+            if (PHP_SAPI !== 'cli' && !headers_sent() && function_exists('dameos_jwt_encode')) {
+                try {
+                    $jwt = dameos_jwt_encode([
+                        'id'            => $userId,
+                        'email'         => (string) ($user['email'] ?? ''),
+                        'name'          => (string) ($user['name'] ?? ''),
+                        'role'          => $role,
+                        'session_token' => $sessionToken,
+                    ], max(300, $ttlSeconds));
+                    setcookie('dameosai_jwt', $jwt, [
+                        'expires'  => time() + max(300, $ttlSeconds),
+                        'path'     => '/',
+                        'domain'   => dameos_session_cookie_domain(),
+                        'secure'   => dameos_is_https(),
+                        'httponly' => true,
+                        'samesite' => 'Lax',
+                    ]);
+                } catch (Throwable $e) {
+                    dameos_write_log('auth-login', 'warning', 'jwt_cookie_failed', 'Unable to issue SSO JWT cookie.', ['error' => $e->getMessage()]);
+                }
+            }
+
+            dameos_write_log('auth-login', 'info', 'login_succeeded', 'User session created.', ['user_id' => $userId, 'role' => $role, 'db_saved' => $dbSaved]);
             return true;
         }
     }
@@ -4871,3 +4920,65 @@ if (!function_exists('dameos_emit_security_headers')) {
 }
 
 dameos_emit_security_headers();
+
+if (!function_exists('dameos_sso_current_user')) {
+    /**
+     * Universal cross-subdomain SSO user resolver (PHP session + `.dameosai.com` JWT cookie fallback).
+     * Verifies against `auth_db()` so all 8 portals stay seamlessly authenticated.
+     * @return array<string, mixed>|null
+     */
+    function dameos_sso_current_user(): ?array
+    {
+        static $resolved = false;
+        static $cached   = null;
+        if ($resolved) {
+            return $cached;
+        }
+        $resolved = true;
+
+        $uid = (string) ($_SESSION['auth_user_id'] ?? ($_SESSION['user_id'] ?? ''));
+
+        if ($uid === '') {
+            $jwt = $_COOKIE['dameosai_jwt'] ?? $_COOKIE['dameosai_jwt_token'] ?? null;
+            if (is_string($jwt) && $jwt !== '' && function_exists('dameos_jwt_decode')) {
+                $decoded = dameos_jwt_decode($jwt);
+                if (is_array($decoded) && !empty($decoded['id']) && !empty($decoded['session_token'])) {
+                    try {
+                        $tok  = (string) $decoded['session_token'];
+                        $stmt = auth_db()->prepare('SELECT id FROM user_sessions WHERE (session_token = ? OR session_token = ?) AND user_id = ? LIMIT 1');
+                        $stmt->execute([$tok, hash('sha256', $tok), (string) $decoded['id']]);
+                        if ($stmt->fetchColumn()) {
+                            $uid = (string) $decoded['id'];
+                            $_SESSION['auth_user_id']       = $uid;
+                            $_SESSION['user_id']            = $uid;
+                            $_SESSION['auth_session_token'] = $tok;
+                            $_SESSION['user_session_token'] = $tok;
+                        }
+                    } catch (Throwable $e) {
+                        // Fall through unauthenticated
+                    }
+                }
+            }
+        }
+
+        if ($uid === '') {
+            return null;
+        }
+
+        try {
+            $stmt = auth_db()->prepare('SELECT * FROM users WHERE id = ? LIMIT 1');
+            $stmt->execute([$uid]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (is_array($row) && strtolower((string) ($row['status'] ?? 'active')) === 'active') {
+                $_SESSION['auth_user_role'] = (string) ($row['role'] ?? 'user');
+                $_SESSION['user_role']      = (string) ($row['role'] ?? 'user');
+                $cached = $row;
+                return $cached;
+            }
+        } catch (Throwable $e) {
+            dameos_write_log('sso', 'error', 'sso_user_load_failed', 'Failed resolving SSO user.', ['error' => $e->getMessage()]);
+        }
+
+        return null;
+    }
+}
