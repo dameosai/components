@@ -4720,7 +4720,7 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
             $lastName  = trim((string) ($data['last_name'] ?? ''));
             $username  = trim((string) ($data['username'] ?? ''));
             $email     = strtolower(trim((string) ($data['email'] ?? '')));
-            $phone     = trim((string) ($data['phone'] ?? ''));
+            $phone     = (string) preg_replace('/[\s().-]+/', '', trim((string) ($data['phone'] ?? '')));
             $password  = (string) ($data['password'] ?? '');
             $confirm   = (string) ($data['confirm_password'] ?? '');
 
@@ -5004,7 +5004,6 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
                 $phoneCandidates = [
                     trim((string) ($user['two_factor_whatsapp_phone'] ?? '')),
                     trim((string) ($user['phone'] ?? '')),
-                    trim((string) ($user['phone_no'] ?? '')),
                 ];
                 $phone = '';
                 foreach ($phoneCandidates as $cand) {
