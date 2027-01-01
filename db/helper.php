@@ -4608,7 +4608,8 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
             }
             if ($status === 'inactive' || $status === 'pending') {
                 dameos_write_log('auth-login', 'warning', 'login_blocked', 'Account is inactive or pending activation.', ['user_id' => (string) $user['id'], 'status' => $status]);
-                return ['ok' => false, 'code' => 'account_inactive', 'user' => null];
+                $resent = function_exists('dameos_auth_resend_activation') && dameos_auth_resend_activation($user);
+                return ['ok' => false, 'code' => $resent ? 'account_inactive_resent' : 'account_inactive', 'user' => null];
             }
 
             // Reset failed attempts & transparently upgrade password hash if needed
@@ -4751,11 +4752,105 @@ function paginate(int $total, int $perPage = 15, int $currentPage = 1): array
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 24 HOUR))'
                 )->execute([$userId, $firstName, $lastName, $fullName, $username, $email, $phone !== '' ? $phone : null, $hash, 'user', 'inactive', $actHash]);
 
-                dameos_write_log('auth-signup', 'info', 'signup_succeeded', 'User registered pending activation.', ['user_id' => $userId]);
-                return ['ok' => true, 'code' => 'otp_sent', 'user_id' => $userId, 'activation_token' => $actToken];
+                $mailSent = function_exists('dameos_auth_send_activation_email')
+                    && dameos_auth_send_activation_email($userId, $email, $fullName, $actToken);
+
+                dameos_write_log('auth-signup', 'info', 'signup_succeeded', 'User registered pending activation.', [
+                    'user_id'               => $userId,
+                    'activation_email_sent' => $mailSent,
+                ]);
+                return ['ok' => true, 'code' => 'activation_email_sent', 'user_id' => $userId, 'activation_token' => $actToken];
             } catch (Throwable $e) {
                 dameos_write_log('auth-signup', 'error', 'signup_failed', 'Database error during registration.', ['error' => $e->getMessage()]);
                 return ['ok' => false, 'code' => 'generic_error', 'user_id' => '', 'activation_token' => ''];
+            }
+        }
+    }
+
+    if (!function_exists('dameos_auth_send_activation_email')) {
+        function dameos_auth_send_activation_email(string $userId, string $email, string $name, string $rawToken): bool
+        {
+            $email = strtolower(trim($email));
+            if (!filter_var($email, FILTER_VALIDATE_EMAIL) || $rawToken === '' || !function_exists('dameos_send_mail')) {
+                return false;
+            }
+            $authBase = rtrim(trim((string) (dameos_env('AUTH_SITE_URL', 'https://auth.dameosai.com') ?? 'https://auth.dameosai.com')), '/');
+            $link     = $authBase . '/activate?token=' . urlencode($rawToken);
+            $safeName = htmlspecialchars(trim($name) !== '' ? $name : 'there', ENT_QUOTES, 'UTF-8');
+            $safeLink = htmlspecialchars($link, ENT_QUOTES, 'UTF-8');
+
+            $html = '<div style="font-family:Inter,Arial,sans-serif;max-width:520px;margin:0 auto;padding:28px;border:1px solid #e2e8f0;border-radius:16px;color:#0f172a;">'
+                . '<h2 style="margin:0 0 12px;font-size:20px;color:#0f172a;">Activate Your Dameosai Account</h2>'
+                . '<p style="margin:0 0 18px;font-size:14px;line-height:1.6;color:#475569;">Hello ' . $safeName . ', click the button below to confirm your email and activate your Dameosai account:</p>'
+                . '<p style="text-align:center;margin:22px 0;"><a href="' . $safeLink . '" style="display:inline-block;padding:12px 24px;background:#0066ff;color:#ffffff;text-decoration:none;border-radius:10px;font-weight:600;font-size:14px;">Activate Account</a></p>'
+                . '<p style="margin:0;font-size:12px;line-height:1.6;color:#64748b;word-break:break-all;">Or copy and paste this link into your browser:<br>' . $safeLink . '</p>'
+                . '<p style="margin:14px 0 0;font-size:12px;color:#64748b;">This link expires in 24 hours.</p>'
+                . '</div>';
+            $text = "Hello {$name},\n\nActivate your Dameosai account by opening this link (valid for 24 hours):\n{$link}\n";
+
+            $sent = dameos_send_mail($email, 'Activate Your Dameosai Account', $html, $text, 'no_reply', 'Dameosai Accounts');
+            dameos_write_log('auth-activate', $sent ? 'info' : 'error', $sent ? 'activation_email_sent' : 'activation_email_failed', $sent ? 'Activation email dispatched.' : 'Failed to send activation email.', [
+                'user_id' => $userId,
+            ]);
+            return $sent;
+        }
+    }
+
+    if (!function_exists('dameos_auth_resend_activation')) {
+        /** @param array<string, mixed> $user */
+        function dameos_auth_resend_activation(array $user): bool
+        {
+            $userId = (string) ($user['id'] ?? '');
+            $email  = strtolower(trim((string) ($user['email'] ?? '')));
+            $name   = trim((string) ($user['first_name'] ?? ($user['name'] ?? '')));
+            if ($userId === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                return false;
+            }
+            $lastSent = (int) ($_SESSION['auth_act_resent_at'][$userId] ?? 0);
+            if ($lastSent > 0 && (time() - $lastSent) < 60) {
+                return false;
+            }
+            try {
+                $rawToken = bin2hex(random_bytes(32));
+                $hash     = hash('sha256', $rawToken);
+                auth_db()->prepare('UPDATE users SET activation_token = ?, activation_expires_at = DATE_ADD(NOW(), INTERVAL 24 HOUR) WHERE id = ?')
+                    ->execute([$hash, $userId]);
+                $sent = dameos_auth_send_activation_email($userId, $email, $name, $rawToken);
+                if ($sent) {
+                    $_SESSION['auth_act_resent_at'][$userId] = time();
+                }
+                return $sent;
+            } catch (Throwable $e) {
+                dameos_write_log('auth-activate', 'error', 'activation_resend_failed', 'Failed regenerating activation token.', ['user_id' => $userId, 'error' => $e->getMessage()]);
+                return false;
+            }
+        }
+    }
+
+    if (!function_exists('dameos_auth_inspect_activation_token')) {
+        function dameos_auth_inspect_activation_token(string $rawToken): string
+        {
+            $token = trim($rawToken);
+            if ($token === '') {
+                return 'expired';
+            }
+            $hash = hash('sha256', $token);
+            try {
+                $stmt = auth_db()->prepare('SELECT status, activation_expires_at FROM users WHERE activation_token = ? LIMIT 1');
+                $stmt->execute([$hash]);
+                $row = $stmt->fetch(PDO::FETCH_ASSOC);
+                if (!is_array($row)) {
+                    return 'expired';
+                }
+                if (strtolower((string) ($row['status'] ?? '')) === 'active') {
+                    return 'active';
+                }
+                if (!empty($row['activation_expires_at']) && strtotime((string) $row['activation_expires_at']) < time()) {
+                    return 'expired';
+                }
+                return 'confirm';
+            } catch (Throwable $e) {
+                return 'expired';
             }
         }
     }

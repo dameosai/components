@@ -61,6 +61,8 @@ if (!function_exists('dameos_message_catalog')) {
             // Auth
             'invalid_credentials'     => 'Invalid email/username or password.',
             'account_inactive'        => 'Your account is not active yet. Please verify your email.',
+            'account_inactive_resent' => 'Your account is not active yet. A fresh activation link has been sent to your email.',
+            'activation_email_sent'   => 'Account created! Please check your email and click the activation link to activate your account.',
             'account_suspended'       => 'Your account has been suspended. Please contact support.',
             'account_activated'       => 'Your account has been activated. You can now sign in.',
             'account_already_active'  => 'Your account is already activated. Please sign in.',
