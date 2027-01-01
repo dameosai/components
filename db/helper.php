@@ -59,6 +59,22 @@ if (!function_exists('dameos_write_log')) {
     }
 }
 
+if (!function_exists('dameos_uploads_root')) {
+    /**
+     * Authoritative centralized uploads root directory shared across all portals.
+     * Defined at top-level before portal boot routines (e.g. ensure_upload_protection).
+     */
+    function dameos_uploads_root(): string
+    {
+        $envDir = trim((string) (dameos_env('PRIVATE_UPLOADS_DIR', '') ?? ($_ENV['PRIVATE_UPLOADS_DIR'] ?? '')));
+        if ($envDir !== '') {
+            return rtrim($envDir, '/\\');
+        }
+        $base = function_exists('dameos_base_path') ? dameos_base_path() : dirname(__DIR__, 2);
+        return rtrim($base, '/\\') . DIRECTORY_SEPARATOR . 'uploads';
+    }
+}
+
 /* ------------------------------------------------------------
  * 2. Environment-Driven Portal & Site URL Helpers (No Defaults)
  * ------------------------------------------------------------ */
@@ -5591,20 +5607,6 @@ if (!function_exists('dameos_sso_current_user')) {
  * 8. Unified Cross-Portal Avatar, Initials & Synchronized Profile API
  *    Shared across DameosAI, Admin, LMS, HRMS, PMS, and Support.
  * ------------------------------------------------------------ */
-if (!function_exists('dameos_uploads_root')) {
-    /**
-     * Authoritative centralized uploads root directory shared across all portals.
-     */
-    function dameos_uploads_root(): string
-    {
-        $envDir = trim((string) (dameos_env('PRIVATE_UPLOADS_DIR', '') ?? ($_ENV['PRIVATE_UPLOADS_DIR'] ?? '')));
-        if ($envDir !== '') {
-            return rtrim($envDir, '/\\');
-        }
-        return rtrim(dameos_base_path(), '/\\') . DIRECTORY_SEPARATOR . 'uploads';
-    }
-}
-
 if (!function_exists('dameos_avatars_upload_dir')) {
     function dameos_avatars_upload_dir(): string
     {
